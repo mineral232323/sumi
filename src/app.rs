@@ -730,9 +730,13 @@ impl App {
             self.canvas.set_callbacks(
                 move || {
                     if let Some(app) = weak.upgrade() {
+                        // One deep clone per commit: the save snapshot. Row and
+                        // header updates read the note in place.
+                        app.canvas.with_note(|note| {
+                            app.update_row(note);
+                            app.update_header(note);
+                        });
                         if let Some(note) = app.canvas.note() {
-                            app.update_row(&note);
-                            app.update_header(&note);
                             app.queue_save(note);
                         }
                     }
@@ -1567,11 +1571,32 @@ impl App {
 
     fn refresh_list(self: &Rc<Self>) {
         let query = self.search.text().to_string().to_lowercase();
-        let metas = self.state.borrow().metas.clone();
-        let shown: Vec<NoteMeta> = metas
-            .into_iter()
+        let shown: Vec<NoteMeta> = self
+            .state
+            .borrow()
+            .metas
+            .iter()
             .filter(|m| query.is_empty() || m.title.to_lowercase().contains(&query))
+            .cloned()
             .collect();
+
+        // Rebuild the rows only when the visible list actually changed. Edits
+        // to a note go through `update_row`, so most refreshes are no-ops.
+        let unchanged = {
+            let st = self.state.borrow();
+            st.displayed.len() == shown.len()
+                && st
+                    .displayed
+                    .iter()
+                    .zip(&shown)
+                    .all(|(id, meta)| id == &meta.id)
+                && st.rows.len() == shown.len()
+        };
+        if unchanged {
+            // The rows are fine; only the highlighted one may have moved.
+            self.sync_list_selection();
+            return;
+        }
 
         {
             let mut st = self.state.borrow_mut();
@@ -1593,21 +1618,27 @@ impl App {
                 .insert(meta.id.clone(), RowWidgets { title, subtitle });
         }
 
+        self.sync_list_selection();
+        self.state.borrow_mut().rebuilding = false;
+    }
+
+    /// Highlight the active note's row without rebuilding the list.
+    fn sync_list_selection(&self) {
         let active = self.state.borrow().active_id.clone();
-        if let Some(active) = active {
-            if let Some(index) = self
-                .state
-                .borrow()
-                .displayed
-                .iter()
-                .position(|id| id == &active)
-            {
-                if let Some(row) = self.note_list.row_at_index(index as i32) {
-                    self.note_list.select_row(Some(&row));
-                }
+        let Some(active) = active else {
+            return;
+        };
+        let index = self
+            .state
+            .borrow()
+            .displayed
+            .iter()
+            .position(|id| id == &active);
+        if let Some(row) = index.and_then(|i| self.note_list.row_at_index(i as i32)) {
+            if self.note_list.selected_row().as_ref() != Some(&row) {
+                self.note_list.select_row(Some(&row));
             }
         }
-        self.state.borrow_mut().rebuilding = false;
     }
 
     fn select_note(self: &Rc<Self>, id: &str) {

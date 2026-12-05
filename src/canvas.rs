@@ -161,6 +161,15 @@ enum LiveItem {
     Erase(Vec<usize>),
 }
 
+/// A built cairo path plus the world-space bounds it covers, so a redraw can
+/// skip strokes that are entirely outside the viewport without touching their
+/// points.
+struct CachedPath {
+    path: Path,
+    bounds: Option<Rect>,
+}
+
+#[derive(Clone)]
 enum Action {
     AddStroke {
         page: usize,
@@ -231,7 +240,21 @@ struct State {
 
     cache: Option<ImageSurface>,
     cache_dirty: bool,
-    path_cache: HashMap<(usize, usize), Path>,
+    /// Camera the current cache was rendered with, so a pure pan can blit the
+    /// old cache shifted instead of re-rendering the whole scene.
+    cache_camera: Camera,
+    /// Cached paper gradient for the infinite canvas, keyed by viewport size.
+    background: Option<ImageSurface>,
+    /// World-space region the cache must redraw, if only part of it changed.
+    /// Lets committing a stroke repaint just that stroke instead of the whole
+    /// visible scene.
+    damage: Option<Rect>,
+    path_cache: HashMap<u64, CachedPath>,
+    /// World-space bounds per stroke id, rebuilt when the ink changes. Keeps
+    /// eraser/selection hit testing from re-walking every point each move.
+    bounds_cache: RefCell<HashMap<u64, Option<Rect>>>,
+    /// Set when strokes have moved or been added, so `bounds_cache` is stale.
+    bounds_dirty: Cell<bool>,
     _scratch_surface: ImageSurface,
     scratch_ctx: Context,
 
@@ -274,7 +297,12 @@ impl State {
             clipboard: Vec::new(),
             cache: None,
             cache_dirty: true,
+            cache_camera: Camera::default(),
+            background: None,
+            damage: None,
             path_cache: HashMap::new(),
+            bounds_cache: RefCell::new(HashMap::new()),
+            bounds_dirty: Cell::new(true),
             _scratch_surface: scratch_surface,
             scratch_ctx,
             pdf_pages: HashMap::new(),
@@ -403,7 +431,45 @@ impl State {
 
     fn invalidate_ink(&mut self) {
         self.path_cache.clear();
+        self.bounds_dirty.set(true);
+        self.damage = None;
         self.cache_dirty = true;
+    }
+
+    /// Mark a world-space region as changed, so the next draw can repaint only
+    /// that part of the cached scene.
+    fn damage_world(&mut self, rect: Rect) {
+        self.damage = Some(match self.damage {
+            Some(current) => union_rect(current, rect),
+            None => rect,
+        });
+        self.cache_dirty = true;
+    }
+
+    /// Damage for one stroke, padded for its width and antialiasing.
+    fn damage_stroke(&mut self, stroke: &Stroke) {
+        if let Some(bounds) = stroke_bounds(stroke) {
+            let pad = stroke.width + 2.0 / self.camera.zoom;
+            self.damage_world(Rect {
+                x: bounds.x - pad,
+                y: bounds.y - pad,
+                w: bounds.w + pad * 2.0,
+                h: bounds.h + pad * 2.0,
+            });
+        } else {
+            self.invalidate_ink();
+        }
+    }
+
+    /// The visible region in world coordinates.
+    fn view_bounds(&self) -> Rect {
+        let z = self.camera.zoom;
+        Rect {
+            x: (0.0 - self.camera.tx) / z,
+            y: (0.0 - self.camera.ty) / z,
+            w: self.width as f64 / z,
+            h: self.height as f64 / z,
+        }
     }
 
     fn clear_selection(&mut self) {
@@ -442,13 +508,15 @@ impl State {
             return false;
         }
         note.touch();
-        self.undo.push(Action::RecolorStrokes {
+        self.bounds_dirty.set(true);
+        let action = Action::RecolorStrokes {
             page,
             color: color.to_string(),
             previous,
-        });
+        };
+        self.damage_action(&action);
+        self.undo.push(action);
         self.redo.clear();
-        self.invalidate_ink();
         true
     }
 
@@ -1128,6 +1196,9 @@ impl Canvas {
             s.stylus_tool = None;
             s.stylus_buttons.clear();
             s.path_cache.clear();
+            s.bounds_cache.borrow_mut().clear();
+            s.bounds_dirty.set(true);
+            s.damage = None;
             s.pdf_pages.clear();
             s.pdf_scale = 0.0;
             s.cache_dirty = true;
@@ -1139,6 +1210,13 @@ impl Canvas {
         }
         self.area.queue_draw();
         emit_view(&self.state);
+    }
+
+    /// Borrow the open note without cloning it, for callers that only need to
+    /// read (e.g. taking a save snapshot).
+    pub fn with_note<R>(&self, f: impl FnOnce(&Note) -> R) -> Option<R> {
+        let state = self.state.borrow();
+        state.note.as_ref().map(f)
     }
 
     pub fn note(&self) -> Option<Note> {
@@ -1192,8 +1270,9 @@ impl Canvas {
             };
             let ok = s.apply_action(&action, false);
             if ok {
+                s.bounds_dirty.set(true);
+                s.damage_action(&action);
                 s.redo.push(action);
-                s.invalidate_ink();
                 if let Some(note) = &mut s.note {
                     note.touch();
                 }
@@ -1219,8 +1298,9 @@ impl Canvas {
             };
             let ok = s.apply_action(&action, true);
             if ok {
+                s.bounds_dirty.set(true);
+                s.damage_action(&action);
                 s.undo.push(action);
-                s.invalidate_ink();
                 if let Some(note) = &mut s.note {
                     note.touch();
                 }
@@ -1578,6 +1658,95 @@ impl Canvas {
 }
 
 impl State {
+    /// Cancel a damage region by overlaying the freshly rendered scene: used
+    /// when only a few strokes changed and the whole frame should not be redone.
+    /// The camera looks the current strokes up by id, so it works for undo and
+    /// redo alike.
+    fn damage_action(&mut self, action: &Action) {
+        let Some(note) = &self.note else {
+            self.invalidate_ink();
+            return;
+        };
+        let mut rects: Vec<Rect> = Vec::new();
+        let pad_zoom = self.camera.zoom;
+        let mut moved: Vec<Rect> = Vec::new();
+        let mut add = |stroke: &Stroke| {
+            if let Some(bounds) = stroke_bounds(stroke) {
+                let pad = stroke.width + 2.0 / pad_zoom;
+                rects.push(Rect {
+                    x: bounds.x - pad,
+                    y: bounds.y - pad,
+                    w: bounds.w + pad * 2.0,
+                    h: bounds.h + pad * 2.0,
+                });
+            }
+        };
+        match action {
+            Action::AddStroke {
+                page,
+                index,
+                stroke,
+            } => {
+                add(stroke);
+                // The restored stroke sits where it was removed from.
+                if let Some(p) = note.pages.get(*page) {
+                    if let Some(s) = p.strokes.get(*index) {
+                        add(s);
+                    }
+                }
+            }
+            Action::Erase { page, items } | Action::AddStrokes { page, items } => {
+                for (index, stroke) in items {
+                    add(stroke);
+                    if let Some(p) = note.pages.get(*page) {
+                        if let Some(s) = p.strokes.get(*index) {
+                            add(s);
+                        }
+                    }
+                }
+            }
+            Action::MoveStrokes { page, ids, dx, dy } => {
+                if let Some(p) = note.pages.get(*page) {
+                    for stroke in p.strokes.iter().filter(|s| ids.contains(&s.id)) {
+                        add(stroke);
+                        let pad = stroke.width + 2.0 / pad_zoom;
+                        let (ax, ay) = (-*dx, -*dy);
+                        if let Some(bounds) = stroke_bounds(stroke) {
+                            // Cover both the before and after positions.
+                            let other = Rect {
+                                x: bounds.x - pad + ax,
+                                y: bounds.y - pad + ay,
+                                w: bounds.w + pad * 2.0,
+                                h: bounds.h + pad * 2.0,
+                            };
+                            moved.push(other);
+                        }
+                    }
+                }
+            }
+            Action::RecolorStrokes { page, previous, .. } => {
+                if let Some(p) = note.pages.get(*page) {
+                    for stroke in p
+                        .strokes
+                        .iter()
+                        .filter(|s| previous.iter().any(|(id, _)| *id == s.id))
+                    {
+                        add(stroke);
+                    }
+                }
+            }
+            Action::AddPage { .. } => {
+                self.invalidate_ink();
+                return;
+            }
+        }
+        rects.extend(moved);
+        match rects.into_iter().reduce(union_rect) {
+            Some(rect) => self.damage_world(rect),
+            None => self.invalidate_ink(),
+        }
+    }
+
     fn apply_action(&mut self, action: &Action, forward: bool) -> bool {
         let Some(note) = &mut self.note else {
             return false;
@@ -1762,9 +1931,9 @@ fn select_click(s: &mut State, x: f64, y: f64, additive: bool) {
         s.selection_page = None;
     }
     let bounds = selection_bounds(note, page, &s.selection);
-    if let Some(id) =
-        stroke_at(note, page, wx, wy, s.camera.zoom).map(|index| note.pages[page].strokes[index].id)
-    {
+    let zoom = s.camera.zoom;
+    let hit = s.stroke_at(page, wx, wy, zoom);
+    if let Some(id) = hit.map(|index| note.pages[page].strokes[index].id) {
         if additive {
             if let Some(position) = s.selection.iter().position(|selected| *selected == id) {
                 s.selection.remove(position);
@@ -1843,7 +2012,8 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
             s.interaction = Interaction::Stroke { page, stroke };
         }
         Tool::Eraser => {
-            let hit = erase_hits(note, page, wx, wy, s.eraser_size / 2.0 / s.camera.zoom);
+            let radius = s.eraser_size / 2.0 / s.camera.zoom;
+            let hit = s.erase_hits(page, wx, wy, radius);
             s.interaction = Interaction::Erase { page, hit };
         }
         Tool::Shape => {
@@ -1859,7 +2029,9 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
                 s.selection_page = None;
             }
             let bounds = selection_bounds(note, page, &s.selection);
-            let hit = stroke_at(note, page, wx, wy, s.camera.zoom)
+            let zoom = s.camera.zoom;
+            let hit = s
+                .stroke_at(page, wx, wy, zoom)
                 .map(|index| note.pages[page].strokes[index].id);
             if let Some(id) = hit {
                 let was_selected = s.selection.contains(&id);
@@ -1957,12 +2129,20 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             }
         }
         Interaction::Erase { page, hit } => {
-            if let Some(note) = &s.note {
-                let new_hits = erase_hits(note, *page, wx, wy, s.eraser_size / 2.0 / s.camera.zoom);
-                for index in new_hits {
-                    if !hit.contains(&index) {
-                        hit.push(index);
-                    }
+            let radius = s.eraser_size / 2.0 / s.camera.zoom;
+            let page = *page;
+            let new_hits = erase_hits_cached(
+                s.note.as_ref(),
+                &s.bounds_cache,
+                &s.bounds_dirty,
+                page,
+                wx,
+                wy,
+                radius,
+            );
+            for index in new_hits {
+                if !hit.contains(&index) {
+                    hit.push(index);
                 }
             }
         }
@@ -2003,6 +2183,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             *delta = (dx, dy);
             if let Some(note) = &mut s.note {
                 if let Some(page_data) = note.pages.get_mut(*page) {
+                    let mut moved = Vec::with_capacity(originals.len());
                     for (index, original) in originals.iter() {
                         if let Some(stroke) = page_data.strokes.get_mut(*index) {
                             stroke.points = original
@@ -2014,12 +2195,22 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                                     p: point.p,
                                 })
                                 .collect();
+                            moved.push(stroke.clone());
                         }
                     }
+                    // Only the moved strokes lost their path; leave the rest of
+                    // the page cached.
+                    for stroke in &moved {
+                        s.path_cache.remove(&stroke.id);
+                    }
+                    for stroke in &moved {
+                        s.damage_stroke(stroke);
+                    }
+                    s.bounds_dirty.set(true);
                 }
+            } else {
+                s.cache_dirty = true;
             }
-            s.path_cache.clear();
-            s.cache_dirty = true;
         }
         Interaction::Pan { start, camera } => {
             s.camera.tx = camera.tx + (x - start.0);
@@ -2051,23 +2242,24 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             let index = page_data.strokes.len();
             page_data.strokes.push(stroke.clone());
             note.touch();
+            let added = stroke.clone();
             s.undo.push(Action::AddStroke {
                 page,
                 index,
                 stroke,
             });
             s.redo.clear();
-            s.invalidate_ink();
+            s.bounds_dirty.set(true);
+            s.damage_stroke(&added);
             true
         }
         Interaction::Erase { page, mut hit } => {
             let (wx, wy) = s.screen_to_world(x, y);
-            if let Some(note) = &s.note {
-                let new_hits = erase_hits(note, page, wx, wy, s.eraser_size / 2.0 / s.camera.zoom);
-                for index in new_hits {
-                    if !hit.contains(&index) {
-                        hit.push(index);
-                    }
+            let radius = s.eraser_size / 2.0 / s.camera.zoom;
+            let new_hits = s.erase_hits(page, wx, wy, radius);
+            for index in new_hits {
+                if !hit.contains(&index) {
+                    hit.push(index);
                 }
             }
             if hit.is_empty() {
@@ -2093,9 +2285,29 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                 return false;
             }
             note.touch();
+            let mut damage: Option<Rect> = None;
+            for (_, stroke) in &items {
+                if let Some(bounds) = stroke_bounds(stroke) {
+                    let pad = stroke.width + 2.0 / s.camera.zoom;
+                    let d = Rect {
+                        x: bounds.x - pad,
+                        y: bounds.y - pad,
+                        w: bounds.w + pad * 2.0,
+                        h: bounds.h + pad * 2.0,
+                    };
+                    damage = Some(match damage {
+                        Some(current) => union_rect(current, d),
+                        None => d,
+                    });
+                }
+            }
+            s.bounds_dirty.set(true);
             s.undo.push(Action::Erase { page, items });
             s.redo.clear();
-            s.invalidate_ink();
+            match damage {
+                Some(d) => s.damage_world(d),
+                None => s.invalidate_ink(),
+            }
             true
         }
         Interaction::Shape {
@@ -2138,13 +2350,15 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             let index = page_data.strokes.len();
             page_data.strokes.push(stroke.clone());
             note.touch();
+            let added = stroke.clone();
             s.undo.push(Action::AddStroke {
                 page,
                 index,
                 stroke,
             });
             s.redo.clear();
-            s.invalidate_ink();
+            s.bounds_dirty.set(true);
+            s.damage_stroke(&added);
             true
         }
         Interaction::Select {
@@ -2218,16 +2432,65 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
     }
 }
 
-fn erase_hits(note: &Note, page: usize, x: f64, y: f64, radius: f64) -> Vec<usize> {
-    let Some(p) = note.pages.get(page) else {
+/// Cached-bounds variant used while erasing. Split out of `State` so the
+/// pointer handlers can call it while `interaction` is mutably borrowed.
+fn erase_hits_cached(
+    note: Option<&Note>,
+    cache: &RefCell<HashMap<u64, Option<Rect>>>,
+    dirty: &Cell<bool>,
+    page: usize,
+    x: f64,
+    y: f64,
+    radius: f64,
+) -> Vec<usize> {
+    let Some(strokes) = note.and_then(|n| n.pages.get(page)) else {
         return Vec::new();
     };
-    p.strokes
-        .iter()
-        .enumerate()
-        .filter(|(_, stroke)| stroke_hit(stroke, x, y, radius + stroke.width * 0.5))
-        .map(|(i, _)| i)
-        .collect()
+    if dirty.get() {
+        cache.borrow_mut().clear();
+        dirty.set(false);
+    }
+    let mut hits = Vec::new();
+    for (index, stroke) in strokes.strokes.iter().enumerate() {
+        let bounds = bounds_cached(cache, stroke);
+        if stroke_hit_with_bounds(stroke, bounds, x, y, radius + stroke.width * 0.5) {
+            hits.push(index);
+        }
+    }
+    hits
+}
+
+fn stroke_at_cached(
+    note: Option<&Note>,
+    cache: &RefCell<HashMap<u64, Option<Rect>>>,
+    dirty: &Cell<bool>,
+    page: usize,
+    x: f64,
+    y: f64,
+    zoom: f64,
+) -> Option<usize> {
+    let page_data = note?.pages.get(page)?;
+    if dirty.get() {
+        cache.borrow_mut().clear();
+        dirty.set(false);
+    }
+    let threshold = 7.0 / zoom;
+    for (index, stroke) in page_data.strokes.iter().enumerate().rev() {
+        let bounds = bounds_cached(cache, stroke);
+        if stroke_hit_with_bounds(stroke, bounds, x, y, threshold + stroke.width * 0.5) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn bounds_cached(cache: &RefCell<HashMap<u64, Option<Rect>>>, stroke: &Stroke) -> Option<Rect> {
+    if let Some(bounds) = cache.borrow().get(&stroke.id) {
+        return *bounds;
+    }
+    let bounds = stroke_bounds(stroke);
+    cache.borrow_mut().insert(stroke.id, bounds);
+    bounds
 }
 
 fn stroke_hit(stroke: &Stroke, x: f64, y: f64, threshold: f64) -> bool {
@@ -2374,18 +2637,6 @@ fn segment_rect_intersects(x1: f64, y1: f64, x2: f64, y2: f64, rect: Rect) -> bo
     true
 }
 
-fn stroke_at(note: &Note, page: usize, x: f64, y: f64, zoom: f64) -> Option<usize> {
-    let page_data = note.pages.get(page)?;
-    let threshold = 7.0 / zoom;
-    page_data
-        .strokes
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, stroke)| stroke_hit(stroke, x, y, threshold + stroke.width * 0.5))
-        .map(|(index, _)| index)
-}
-
 fn union_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -2464,17 +2715,40 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             s.cache = None;
             s.cache_dirty = true;
         }
-        if s.cache_dirty || s.cache.is_none() {
-            if let Ok(surface) =
+        if s.cache_dirty {
+            let dpr = sf as f64;
+            // Cheapest path first: the camera did not move and only a known
+            // region changed, so paint that region straight into the existing
+            // cache instead of allocating a frame and blitting the old one.
+            let in_place = s.cache.is_some()
+                && s.damage.is_some()
+                && (s.camera.tx - s.cache_camera.tx) == 0.0
+                && (s.camera.ty - s.cache_camera.ty) == 0.0
+                && (s.camera.zoom - s.cache_camera.zoom).abs() < 1e-9
+                && s.cache
+                    .as_ref()
+                    .map(|c| c.width() == w * sf && c.height() == h * sf)
+                    .unwrap_or(false);
+            if in_place {
+                let region = s.damage.take().unwrap();
+                let cache = s.cache.as_ref().unwrap();
+                if let Ok(cache_ctx) = Context::new(cache) {
+                    cache_ctx.set_antialias(cairo::Antialias::Best);
+                    cache_ctx.scale(dpr, dpr);
+                    s.repaint_region(&cache_ctx, w, h, dpr, region);
+                }
+                s.cache_dirty = false;
+            } else if let Ok(surface) =
                 ImageSurface::create(Format::ARgb32, (w * sf).max(1), (h * sf).max(1))
             {
-                if let Ok(cache_ctx) = Context::new(&surface) {
-                    cache_ctx.set_antialias(cairo::Antialias::Best);
-                    cache_ctx.scale(sf as f64, sf as f64);
-                    s.draw_scene(&cache_ctx, w as f64, h as f64, sf as f64);
-                    s.cache = Some(surface);
-                    s.cache_dirty = false;
-                }
+                let same_size = s
+                    .cache
+                    .as_ref()
+                    .map(|c| c.width() == w * sf && c.height() == h * sf)
+                    .unwrap_or(false);
+                let previous = if same_size { s.cache.take() } else { None };
+                s.repaint_cache(&surface, w, h, dpr, previous);
+                s.cache = Some(surface);
             }
         }
         if let Some(cache) = &s.cache {
@@ -2493,14 +2767,158 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
     }
 }
 
+/// Whether the app is in dark mode. Rendering is also exercised by tests,
+/// where GTK is not initialised.
+fn style_is_dark() -> bool {
+    gtk::is_initialized() && libadwaita::StyleManager::default().is_dark()
+}
+
 impl State {
+    /// Render the scene into `surface`. When `previous` is the frame from the
+    /// same zoom and size, a pure camera pan is cheaper: blit it shifted and
+    /// redraw only the strips the shift uncovered.
+    #[allow(unused_must_use)]
+    fn repaint_cache(
+        &mut self,
+        surface: &ImageSurface,
+        w: i32,
+        h: i32,
+        dpr: f64,
+        previous: Option<ImageSurface>,
+    ) {
+        let Ok(cache_ctx) = Context::new(surface) else {
+            return;
+        };
+        cache_ctx.set_antialias(cairo::Antialias::Best);
+        cache_ctx.scale(dpr, dpr);
+
+        let dx = self.camera.tx - self.cache_camera.tx;
+        let dy = self.camera.ty - self.cache_camera.ty;
+        let same_zoom = (self.camera.zoom - self.cache_camera.zoom).abs() < 1e-9;
+        let damage = self.damage.take();
+        self.cache_camera = self.camera;
+
+        let old = previous.filter(|_| same_zoom);
+        let panning = dx != 0.0 || dy != 0.0;
+        if old.is_none() || (!panning && damage.is_none()) {
+            self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, None);
+            return;
+        }
+        let Some(old) = old else {
+            self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, None);
+            return;
+        };
+
+        if !panning {
+            // Ink changed but the camera did not: repaint just the damaged
+            // area over the previous frame.
+            let _ = cache_ctx.set_source_surface(&old, 0.0, 0.0);
+            let _ = cache_ctx.paint();
+            if let Some(region) = damage {
+                self.repaint_region(&cache_ctx, w, h, dpr, region);
+            }
+            return;
+        }
+
+        let _ = cache_ctx.set_source_surface(&old, dx, dy);
+        let _ = cache_ctx.paint();
+
+        let pw = w as f64;
+        let ph = h as f64;
+        let mut strips: Vec<Rect> = Vec::new();
+        if dx > 0.0 {
+            strips.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: dx.min(pw),
+                h: ph,
+            });
+        } else if dx < 0.0 {
+            let wdt = (-dx).min(pw);
+            strips.push(Rect {
+                x: pw - wdt,
+                y: 0.0,
+                w: wdt,
+                h: ph,
+            });
+        }
+        if dy > 0.0 {
+            strips.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: pw,
+                h: dy.min(ph),
+            });
+        } else if dy < 0.0 {
+            let hgt = (-dy).min(ph);
+            strips.push(Rect {
+                x: 0.0,
+                y: ph - hgt,
+                w: pw,
+                h: hgt,
+            });
+        }
+
+        let z = self.camera.zoom;
+        for strip in strips {
+            if strip.w <= 0.0 || strip.h <= 0.0 {
+                continue;
+            }
+            let cull = Rect {
+                x: (strip.x - self.camera.tx) / z,
+                y: (strip.y - self.camera.ty) / z,
+                w: strip.w / z,
+                h: strip.h / z,
+            };
+            cache_ctx.save();
+            cache_ctx.rectangle(strip.x, strip.y, strip.w, strip.h);
+            cache_ctx.clip();
+            cache_ctx.new_path();
+            self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, Some(cull));
+            cache_ctx.restore();
+        }
+    }
+
+    /// Repaint `region` (world coordinates) over whatever `ctx`'s surface
+    /// already holds, without touching the rest of it.
+    #[allow(unused_must_use)]
+    fn repaint_region(&mut self, ctx: &Context, w: i32, h: i32, dpr: f64, region: Rect) {
+        let z = self.camera.zoom;
+        let sx = region.x * z + self.camera.tx;
+        let sy = region.y * z + self.camera.ty;
+        let sw = region.w * z;
+        let sh = region.h * z;
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        ctx.save();
+        ctx.rectangle(sx, sy, sw, sh);
+        ctx.clip();
+        ctx.new_path();
+        self.draw_scene_culled(ctx, w as f64, h as f64, dpr, Some(region));
+        ctx.restore();
+    }
+
     #[allow(unused_must_use)]
     fn draw_scene(&mut self, ctx: &Context, w: f64, h: f64, sf: f64) {
-        let dark = libadwaita::StyleManager::default().is_dark();
+        self.draw_scene_culled(ctx, w, h, sf, None);
+    }
+
+    /// Draw the scene, restricted to `cull` (world coordinates) when given.
+    /// During a pan only the newly exposed strips are redrawn, so this also
+    /// limits the stroke rebuild to what those strips actually show.
+    #[allow(unused_must_use)]
+    fn draw_scene_culled(&mut self, ctx: &Context, w: f64, h: f64, sf: f64, cull: Option<Rect>) {
+        let dark = style_is_dark();
         let Some(kind) = self.note.as_ref().map(|n| n.kind) else {
             ctx.set_source_rgb(0.92, 0.915, 0.895);
             let _ = ctx.paint();
             return;
+        };
+
+        let view = match cull {
+            Some(cull) => cull,
+            None => self.view_bounds(),
         };
 
         if kind == NoteKind::Infinite {
@@ -2508,7 +2926,7 @@ impl State {
             ctx.save();
             ctx.translate(self.camera.tx, self.camera.ty);
             ctx.scale(self.camera.zoom, self.camera.zoom);
-            self.draw_page_strokes(ctx, 0, None);
+            self.draw_page_strokes(ctx, 0, Some(view));
             ctx.restore();
         } else {
             if dark {
@@ -2523,35 +2941,61 @@ impl State {
             ctx.translate(self.camera.tx, self.camera.ty);
             ctx.scale(self.camera.zoom, self.camera.zoom);
 
-            let z = self.camera.zoom;
-            let x0 = (0.0 - self.camera.tx) / z;
-            let y0 = (0.0 - self.camera.ty) / z;
-            let x1 = (w - self.camera.tx) / z;
-            let y1 = (h - self.camera.ty) / z;
             let visible: Vec<usize> = self
                 .layout
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.intersects(x0, y0, x1 - x0, y1 - y0))
+                .filter(|(_, r)| r.intersects(view.x, view.y, view.w, view.h))
                 .map(|(i, _)| i)
                 .collect();
             for &index in &visible {
                 let rect = self.layout[index];
-                self.draw_page_card(ctx, index, rect, dark);
+                self.draw_page_card(ctx, index, rect, dark, view);
             }
             ctx.restore();
             self.draw_page_labels(ctx, &visible, dark);
         }
     }
 
-    fn draw_infinite_background(&self, ctx: &Context, w: f64, h: f64) {
-        let gradient =
-            cairo::RadialGradient::new(w * 0.5, h * 0.42, 0.0, w * 0.5, h * 0.42, w.max(h) * 0.85);
-        gradient.add_color_stop_rgb(0.0, 0.988, 0.984, 0.969);
-        gradient.add_color_stop_rgb(0.65, 0.973, 0.967, 0.949);
-        gradient.add_color_stop_rgb(1.0, 0.949, 0.942, 0.922);
-        let _ = ctx.set_source(&gradient);
-        let _ = ctx.paint();
+    fn draw_infinite_background(&mut self, ctx: &Context, w: f64, h: f64) {
+        // The paper gradient only depends on the viewport size, and painting a
+        // full-window radial gradient costs several milliseconds, so render it
+        // once and blit it afterwards.
+        let needs_gradient = self
+            .background
+            .as_ref()
+            .map(|surface| surface.width() != w as i32 || surface.height() != h as i32)
+            .unwrap_or(true);
+        if needs_gradient {
+            if let Ok(surface) = ImageSurface::create(Format::ARgb32, w as i32, h as i32) {
+                if let Ok(temp) = Context::new(&surface) {
+                    let gradient = cairo::RadialGradient::new(
+                        w * 0.5,
+                        h * 0.42,
+                        0.0,
+                        w * 0.5,
+                        h * 0.42,
+                        w.max(h) * 0.85,
+                    );
+                    gradient.add_color_stop_rgb(0.0, 0.988, 0.984, 0.969);
+                    gradient.add_color_stop_rgb(0.65, 0.973, 0.967, 0.949);
+                    gradient.add_color_stop_rgb(1.0, 0.949, 0.942, 0.922);
+                    let _ = temp.set_source(&gradient);
+                    let _ = temp.paint();
+                }
+                self.background = Some(surface);
+            }
+        }
+        match &self.background {
+            Some(surface) => {
+                let _ = ctx.set_source_surface(surface, 0.0, 0.0);
+                let _ = ctx.paint();
+            }
+            None => {
+                ctx.set_source_rgb(0.97, 0.966, 0.949);
+                let _ = ctx.paint();
+            }
+        }
 
         let mut step = INFINITE_GRID * self.camera.zoom;
         while step < 13.0 {
@@ -2559,21 +3003,35 @@ impl State {
         }
         let ox = self.camera.tx.rem_euclid(step);
         let oy = self.camera.ty.rem_euclid(step);
-        ctx.set_source_rgba(0.10, 0.10, 0.11, 0.13);
-        let mut x = ox;
-        while x < w {
-            let mut y = oy;
-            while y < h {
-                ctx.arc(x, y, 1.05, 0.0, TAU);
-                let _ = ctx.fill();
-                y += step;
-            }
-            x += step;
+        // One dot per cell is the whole pattern, so fill a single tile once and
+        // repeat it instead of building thousands of arcs every frame.
+        let size = step.ceil().max(1.0);
+        let scale = step / size;
+        let tile = self.grid_tile(size, scale);
+        let pattern = cairo::SurfacePattern::create(&tile);
+        pattern.set_extend(cairo::Extend::Repeat);
+        pattern.set_filter(cairo::Filter::Good);
+        pattern.set_matrix(cairo::Matrix::new(scale, 0.0, 0.0, scale, ox, oy));
+        let _ = ctx.set_source(&pattern);
+        let _ = ctx.paint();
+    }
+
+    /// A `size`×`size` tile holding one grid dot, scaled by `scale` so the
+    /// repeating period is exactly the requested step.
+    fn grid_tile(&self, size: f64, scale: f64) -> ImageSurface {
+        let surface = ImageSurface::create(Format::ARgb32, size as i32, size as i32)
+            .unwrap_or_else(|_| ImageSurface::create(Format::ARgb32, 1, 1).unwrap());
+        if let Ok(ctx) = Context::new(&surface) {
+            ctx.set_source_rgba(0.10, 0.10, 0.11, 0.13);
+            ctx.new_sub_path();
+            ctx.arc(0.0, 0.0, 1.05 / scale.max(1e-6), 0.0, TAU);
+            let _ = ctx.fill();
         }
+        surface
     }
 
     #[allow(unused_must_use)]
-    fn draw_page_card(&mut self, ctx: &Context, index: usize, rect: Rect, dark: bool) {
+    fn draw_page_card(&mut self, ctx: &Context, index: usize, rect: Rect, dark: bool, view: Rect) {
         let radius = 7.0;
         // Soft shadow.
         ctx.set_source_rgba(0.0, 0.0, 0.0, if dark { 0.42 } else { 0.075 });
@@ -2621,7 +3079,13 @@ impl State {
         rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
         ctx.clip();
         ctx.new_path();
-        self.draw_page_strokes(ctx, index, Some(rect));
+        let ink_view = Rect {
+            x: view.x.max(rect.x),
+            y: view.y.max(rect.y),
+            w: (view.x + view.w).min(rect.x + rect.w) - view.x.max(rect.x),
+            h: (view.y + view.h).min(rect.y + rect.h) - view.y.max(rect.y),
+        };
+        self.draw_page_strokes(ctx, index, Some(ink_view));
         ctx.restore();
 
         // Hairline border.
@@ -2696,46 +3160,111 @@ impl State {
         self.pdf_pages.retain(|i, _| visible.contains(i));
     }
 
-    fn ensure_path(&mut self, page: usize, index: usize) {
-        if self.path_cache.contains_key(&(page, index)) {
-            return;
-        }
+    fn ensure_path(&mut self, page: usize, index: usize) -> Option<&CachedPath> {
         let stroke = self
             .note
             .as_ref()
             .and_then(|n| n.pages.get(page))
-            .and_then(|p| p.strokes.get(index))
-            .cloned();
-        let Some(stroke) = stroke else {
-            return;
+            .and_then(|p| p.strokes.get(index))?;
+        // Keyed by stroke id: inserting or erasing a stroke shifts indices but
+        // not the ids, so untouched strokes keep their built path.
+        if let std::collections::hash_map::Entry::Vacant(e) = self.path_cache.entry(stroke.id) {
+            let stroke = stroke.clone();
+            self.scratch_ctx.new_path();
+            build_stroke_path(&self.scratch_ctx, &stroke);
+            if let Ok(path) = self.scratch_ctx.copy_path() {
+                e.insert(CachedPath {
+                    path,
+                    bounds: stroke_bounds(&stroke),
+                });
+            }
+        }
+        self.path_cache.get(&stroke.id)
+    }
+
+    /// Strokes under the eraser, tested against cached bounds first.
+    fn erase_hits(&self, page: usize, x: f64, y: f64, radius: f64) -> Vec<usize> {
+        erase_hits_cached(
+            self.note.as_ref(),
+            &self.bounds_cache,
+            &self.bounds_dirty,
+            page,
+            x,
+            y,
+            radius,
+        )
+    }
+
+    /// Topmost stroke under the cursor, tested against cached bounds first.
+    fn stroke_at(&self, page: usize, x: f64, y: f64, zoom: f64) -> Option<usize> {
+        stroke_at_cached(
+            self.note.as_ref(),
+            &self.bounds_cache,
+            &self.bounds_dirty,
+            page,
+            x,
+            y,
+            zoom,
+        )
+    }
+
+    /// Build every path for a page that the viewport can show. Bounds come
+    /// from the id-keyed cache, so this walks points only when the ink changed
+    /// rather than on every frame.
+    fn ensure_page_paths(&mut self, page: usize, view: Option<Rect>) {
+        if self.bounds_dirty.get() {
+            self.bounds_cache.borrow_mut().clear();
+            self.bounds_dirty.set(false);
+        }
+        let visible: Vec<usize> = {
+            let Some(page_data) = self.note.as_ref().and_then(|n| n.pages.get(page)) else {
+                return;
+            };
+            let mut cache = self.bounds_cache.borrow_mut();
+            page_data
+                .strokes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, stroke)| {
+                    let bounds = match cache.get(&stroke.id) {
+                        Some(bounds) => *bounds,
+                        None => {
+                            let bounds = stroke_bounds(stroke);
+                            cache.insert(stroke.id, bounds);
+                            bounds
+                        }
+                    };
+                    let visible = match (view, bounds) {
+                        (Some(rect), Some(b)) => b.intersects(rect.x, rect.y, rect.w, rect.h),
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    visible.then_some(index)
+                })
+                .collect()
         };
-        self.scratch_ctx.new_path();
-        build_stroke_path(&self.scratch_ctx, &stroke);
-        if let Ok(path) = self.scratch_ctx.copy_path() {
-            self.path_cache.insert((page, index), path);
+        for index in visible {
+            self.ensure_path(page, index);
         }
     }
 
     #[allow(unused_must_use)]
-    fn draw_page_strokes(&mut self, ctx: &Context, page: usize, _clip: Option<Rect>) {
-        let count = self
-            .note
-            .as_ref()
-            .and_then(|n| n.pages.get(page))
-            .map(|p| p.strokes.len())
-            .unwrap_or(0);
-        for index in 0..count {
-            self.ensure_path(page, index);
-        }
+    fn draw_page_strokes(&mut self, ctx: &Context, page: usize, view: Option<Rect>) {
+        self.ensure_page_paths(page, view);
         let Some(note) = &self.note else {
             return;
         };
         let Some(page_data) = note.pages.get(page) else {
             return;
         };
-        for (index, stroke) in page_data.strokes.iter().enumerate() {
-            if let Some(path) = self.path_cache.get(&(page, index)) {
-                paint_stroke(ctx, stroke, path, 1.0);
+        for stroke in page_data.strokes.iter() {
+            if let Some(cached) = self.path_cache.get(&stroke.id) {
+                if let (Some(rect), Some(bounds)) = (view, cached.bounds) {
+                    if !bounds.intersects(rect.x, rect.y, rect.w, rect.h) {
+                        continue;
+                    }
+                }
+                paint_stroke(ctx, stroke, &cached.path, 1.0);
             }
         }
     }
@@ -2814,9 +3343,9 @@ impl State {
                         if let Some(page_data) = note.pages.get(page) {
                             for index in hit {
                                 if let Some(stroke) = page_data.strokes.get(index) {
-                                    if let Some(path) = self.path_cache.get(&(page, index)) {
+                                    if let Some(path) = self.path_cache.get(&stroke.id) {
                                         ctx.new_path();
-                                        ctx.append_path(path);
+                                        ctx.append_path(&path.path);
                                         ctx.set_line_width((stroke.width + 0.5).max(0.4));
                                         ctx.set_line_cap(cairo::LineCap::Round);
                                         ctx.set_line_join(cairo::LineJoin::Round);
@@ -2868,9 +3397,13 @@ impl State {
                                         Some(current) => union_rect(current, stroke_bounds),
                                     });
                                 }
-                                if let Some(path) = self.path_cache.get(&(page, *index)) {
+                                if let Some(path) = page_data
+                                    .strokes
+                                    .get(*index)
+                                    .and_then(|st| self.path_cache.get(&st.id))
+                                {
                                     ctx.new_path();
-                                    ctx.append_path(path);
+                                    ctx.append_path(&path.path);
                                     ctx.set_line_width((stroke.width + 5.0 / zoom).max(1.0));
                                     ctx.set_line_cap(cairo::LineCap::Round);
                                     ctx.set_line_join(cairo::LineJoin::Round);
@@ -2981,6 +3514,26 @@ pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
     ctx.new_path();
     build_stroke_path(ctx, stroke);
     let _ = ctx.stroke();
+}
+
+/// Hit test against a stroke, using an already-computed bounding box.
+fn stroke_hit_with_bounds(
+    stroke: &Stroke,
+    bounds: Option<Rect>,
+    x: f64,
+    y: f64,
+    threshold: f64,
+) -> bool {
+    if let Some(b) = bounds {
+        if x < b.x - threshold
+            || x > b.x + b.w + threshold
+            || y < b.y - threshold
+            || y > b.y + b.h + threshold
+        {
+            return false;
+        }
+    }
+    stroke_hit(stroke, x, y, threshold)
 }
 
 /// Bounding box of every stroke on a page, in world coordinates.
@@ -3145,8 +3698,7 @@ fn build_live_stroke_path(ctx: &Context, stroke: &Stroke) {
         ctx.line_to(x + 0.01, y);
         return;
     }
-    let xy: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
-    append_smooth_polyline(ctx, &xy);
+    append_centripetal_spline(ctx, &points);
 }
 
 pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
@@ -3154,71 +3706,58 @@ pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
         append_shape_path(ctx, kind, &stroke.points);
         return;
     }
-    let samples = stroke_samples(stroke);
-    if samples.is_empty() {
+    let points = smooth_points(&stroke.points);
+    if points.is_empty() {
         return;
     }
-    if samples.len() == 1 {
-        let (x, y) = samples[0];
+    if points.len() == 1 {
+        let (x, y) = (points[0].x, points[0].y);
         // A tiny segment plus round caps renders as a dot.
         ctx.move_to(x, y);
         ctx.line_to(x + 0.01, y);
         return;
     }
-    append_smooth_polyline(ctx, &samples);
+    append_centripetal_spline(ctx, &points);
 }
 
-/// Append a Catmull-Rom spline through the points as cubic Beziers.
-fn append_smooth_polyline(ctx: &Context, points: &[(f64, f64)]) {
-    if points.is_empty() {
-        return;
-    }
-    ctx.move_to(points[0].0, points[0].1);
-    if points.len() == 1 {
-        return;
-    }
-    for i in 1..points.len() {
-        let p0 = points[i.saturating_sub(2)];
-        let p1 = points[i - 1];
-        let p2 = points[i];
-        let p3 = points[(i + 1).min(points.len() - 1)];
-        let c1x = p1.0 + (p2.0 - p0.0) / 6.0;
-        let c1y = p1.1 + (p2.1 - p0.1) / 6.0;
-        let c2x = p2.0 - (p3.0 - p1.0) / 6.0;
-        let c2y = p2.1 - (p3.1 - p1.1) / 6.0;
-        ctx.curve_to(c1x, c1y, c2x, c2y, p2.0, p2.1);
-    }
-}
-
-fn stroke_samples(stroke: &Stroke) -> Vec<(f64, f64)> {
-    let points = smooth_points(&stroke.points);
-    if points.is_empty() {
-        return Vec::new();
-    }
-    if points.len() == 1 {
-        return vec![(points[0].x, points[0].y)];
-    }
-
-    let mut out = Vec::new();
+/// Append a centripetal Catmull-Rom spline as cubic Beziers, one curve per
+/// input segment. This is the same curve the old dense 0.8 px sampler
+/// approximated, but with one cubic per sample instead of one per 0.8 px of
+/// travel, which shrinks the path (and the cost of `stroke()`) several-fold.
+fn append_centripetal_spline(ctx: &Context, points: &[Point]) {
     let n = points.len();
+    ctx.move_to(points[0].x, points[0].y);
     for i in 0..n - 1 {
         let p0 = points[i.saturating_sub(1)];
         let p1 = points[i];
         let p2 = points[i + 1];
         let p3 = points[(i + 2).min(n - 1)];
-        let dx = p2.x - p1.x;
-        let dy = p2.y - p1.y;
-        let dist = (dx * dx + dy * dy).sqrt();
-        // Dense sampling plus a centripetal spline keeps fast strokes smooth.
-        let steps = ((dist / 0.8).ceil() as usize).clamp(1, 240);
-        for step in 0..steps {
-            let t = step as f64 / steps as f64;
-            out.push(catmull_centripetal(p0, p1, p2, p3, t));
-        }
+        let (c1, c2) = centripetal_controls(p0, p1, p2, p3);
+        ctx.curve_to(c1.0, c1.1, c2.0, c2.1, p2.x, p2.y);
     }
-    let last = points[n - 1];
-    out.push((last.x, last.y));
-    out
+}
+
+/// Centripetal knot spacing (square root of the chord length).
+fn knot(a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    (dx * dx + dy * dy).sqrt().sqrt().max(1e-4)
+}
+
+/// Cubic Bezier control points of the centripetal Catmull-Rom segment
+/// `p1 -> p2`. For non-uniform knots `t0..t3` this is exactly
+/// `p1 + (p2 - p0) * (t2 - t1) / (3 (t2 - t0))` and
+/// `p2 - (p3 - p1) * (t2 - t1) / (3 (t3 - t1))`.
+fn centripetal_controls(p0: Point, p1: Point, p2: Point, p3: Point) -> ((f64, f64), (f64, f64)) {
+    let k0 = knot(p0, p1);
+    let k1 = knot(p1, p2);
+    let k2 = knot(p2, p3);
+    let a = k1 / (3.0 * (k0 + k1).max(1e-6));
+    let b = k1 / (3.0 * (k1 + k2).max(1e-6));
+    (
+        (p1.x + (p2.x - p0.x) * a, p1.y + (p2.y - p0.y) * a),
+        (p2.x - (p3.x - p1.x) * b, p2.y - (p3.y - p1.y) * b),
+    )
 }
 
 /// Smooth sparse, uneven pen samples before interpolation. Fast strokes
@@ -3247,38 +3786,6 @@ fn smooth_points(points: &[Point]) -> Vec<Point> {
         }
     }
     out
-}
-
-/// Centripetal Catmull-Rom interpolation. Unlike the uniform variant, this
-/// avoids cusps and overshoot when pen samples are unevenly spaced, which is
-/// exactly what happens when writing quickly.
-fn catmull_centripetal(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> (f64, f64) {
-    fn knot(a: Point, b: Point) -> f64 {
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        (dx * dx + dy * dy).sqrt().sqrt().max(1e-4)
-    }
-    fn lerp(a: Point, b: Point, t: f64) -> Point {
-        Point {
-            x: a.x + (b.x - a.x) * t,
-            y: a.y + (b.y - a.y) * t,
-            p: 1.0,
-        }
-    }
-
-    let t0 = 0.0;
-    let t1 = t0 + knot(p0, p1);
-    let t2 = t1 + knot(p1, p2);
-    let t3 = t2 + knot(p2, p3);
-    let tt = t1 + (t2 - t1) * t;
-
-    let a1 = lerp(p0, p1, (tt - t0) / (t1 - t0));
-    let a2 = lerp(p1, p2, (tt - t1) / (t2 - t1));
-    let a3 = lerp(p2, p3, (tt - t2) / (t3 - t2));
-    let b1 = lerp(a1, a2, (tt - t0) / (t2 - t0));
-    let b2 = lerp(a2, a3, (tt - t1) / (t3 - t1));
-    let c = lerp(b1, b2, (tt - t1) / (t2 - t1));
-    (c.x, c.y)
 }
 
 #[cfg(test)]
@@ -3311,6 +3818,332 @@ mod tests {
         state.note = Some(note);
         state.tool = Tool::Select;
         state
+    }
+
+    fn render_state(
+        state: &mut State,
+        w: i32,
+        h: i32,
+        previous: Option<ImageSurface>,
+    ) -> ImageSurface {
+        let surface = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        state.repaint_cache(&surface, w, h, 1.0, previous);
+        surface
+    }
+
+    fn pixels(surface: &mut ImageSurface) -> Vec<u8> {
+        let stride = surface.stride() as usize;
+        let height = surface.height() as usize;
+        let mut data = surface.data().unwrap();
+        data.as_mut()
+            .to_vec()
+            .chunks(4)
+            .take(stride * height / 4)
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn pixel_diff(a: &[u8], b: &[u8]) -> usize {
+        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
+    }
+
+    fn assert_close(mut a: ImageSurface, mut b: ImageSurface, what: &str) {
+        let pa = pixels(&mut a);
+        let pb = pixels(&mut b);
+        let differing = pixel_diff(&pa, &pb);
+        assert!(
+            differing < pa.len() / 200,
+            "{what} differs from a full render: {differing} of {} bytes",
+            pa.len()
+        );
+    }
+
+    #[test]
+    fn panned_cache_matches_a_full_render() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "pan");
+        note.add_page();
+        note.pages[1].strokes.push(Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 6.0,
+            points: vec![
+                Point {
+                    x: 120.0,
+                    y: 300.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 400.0,
+                    y: 500.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 700.0,
+                    y: 320.0,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+        });
+        state.layout = note.layout();
+        state.note = Some(note);
+        state.width = 800;
+        state.height = 700;
+        state.camera = Camera {
+            tx: -40.0,
+            ty: -220.0,
+            zoom: 0.7,
+        };
+
+        // First frame fills the cache from scratch.
+        state.cache_dirty = true;
+        let first = render_state(&mut state, 800, 700, None);
+        state.cache = Some(first);
+        state.cache_camera = state.camera;
+
+        // Pan by a non-integer offset, as a trackpad drag would.
+        state.camera.tx += 37.0;
+        state.camera.ty -= 23.0;
+        let previous = state.cache.take();
+        let panned = render_state(&mut state, 800, 700, previous);
+
+        // The same camera, rendered from scratch.
+        state.cache = None;
+        state.cache_camera = state.camera;
+        let fresh = render_state(&mut state, 800, 700, None);
+
+        let mut panned = panned;
+        let mut fresh = fresh;
+        let a = pixels(&mut panned);
+        let b = pixels(&mut fresh);
+        let differing = pixel_diff(&a, &b);
+        assert!(
+            differing < a.len() / 200,
+            "strip redraw differs from a full render: {differing} of {} bytes",
+            a.len()
+        );
+    }
+
+    #[test]
+    fn damaged_repaint_matches_a_full_render() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "damage");
+        for s_i in 0..300u64 {
+            note.pages[0].strokes.push(Stroke {
+                id: s_i + 1,
+                tool: StrokeTool::Pen,
+                color: "#000000".into(),
+                width: 4.0,
+                points: (0..40)
+                    .map(|i| Point {
+                        x: 20.0 + (i as f64) * 8.0,
+                        y: 30.0 + (s_i as f64) * 2.0 + ((i * 5) % 9) as f64,
+                        p: 0.5,
+                    })
+                    .collect(),
+                shape: None,
+            });
+        }
+        state.note = Some(note);
+        state.width = 640;
+        state.height = 480;
+        state.camera = Camera {
+            tx: 10.0,
+            ty: 10.0,
+            zoom: 1.0,
+        };
+
+        state.cache_dirty = true;
+        let first = render_state(&mut state, 640, 480, None);
+        state.cache = Some(first);
+        state.cache_camera = state.camera;
+
+        // A new stroke appears mid-canvas; only its area may be repainted.
+        let added = Stroke {
+            id: 9999,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 5.0,
+            points: vec![
+                Point {
+                    x: 100.0,
+                    y: 120.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 200.0,
+                    y: 160.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 260.0,
+                    y: 120.0,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+        };
+        state.note.as_mut().unwrap().pages[0]
+            .strokes
+            .push(added.clone());
+        state.bounds_dirty.set(true);
+        state.damage_stroke(&added);
+        let previous = state.cache.take();
+        let damaged = render_state(&mut state, 640, 480, previous);
+
+        state.cache = None;
+        state.cache_camera = state.camera;
+        let fresh = render_state(&mut state, 640, 480, None);
+
+        let mut damaged = damaged;
+        let mut fresh = fresh;
+        let a = pixels(&mut damaged);
+        let b = pixels(&mut fresh);
+        let differing = pixel_diff(&a, &b);
+        assert!(
+            differing < a.len() / 200,
+            "damage repaint differs from a full render: {differing} of {} bytes",
+            a.len()
+        );
+    }
+
+    #[test]
+    fn undo_damage_covers_the_restored_stroke() {
+        let mut state = state_with_stroke();
+        // Erase the one stroke, then undo: the damage must cover where the
+        // stroke comes back, not just where it was measured.
+        let action = Action::Erase {
+            page: 0,
+            items: vec![(0, state.note.as_ref().unwrap().pages[0].strokes[0].clone())],
+        };
+        assert!(state.apply_action(&action, true));
+        state.damage = None;
+        assert!(state.apply_action(&action, false));
+        state.damage_action(&action);
+        let damage = state
+            .damage
+            .expect("undo should damage the restored stroke");
+        assert!(damage.w > 0.0 && damage.h > 0.0);
+        assert!(
+            damage.x <= 10.0 && damage.y <= 10.0,
+            "damage {damage:?} misses the stroke at 10,10"
+        );
+    }
+
+    #[test]
+    fn erase_and_undo_damage_match_a_full_render() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "undo");
+        for s_i in 0..200u64 {
+            note.pages[0].strokes.push(Stroke {
+                id: s_i + 1,
+                tool: StrokeTool::Pen,
+                color: "#000000".into(),
+                width: 4.0,
+                points: (0..20)
+                    .map(|i| Point {
+                        x: 20.0 + (s_i % 20) as f64 * 28.0 + (i as f64) * 1.0,
+                        y: 20.0 + (s_i / 20) as f64 * 30.0 + ((i * 5) % 7) as f64,
+                        p: 0.5,
+                    })
+                    .collect(),
+                shape: None,
+            });
+        }
+        state.note = Some(note);
+        state.width = 640;
+        state.height = 480;
+
+        state.cache_dirty = true;
+        let first = render_state(&mut state, 640, 480, None);
+        state.cache = Some(first);
+        state.cache_camera = state.camera;
+
+        // Erase one stroke exactly as pointer_up does.
+        let removed = state.note.as_mut().unwrap().pages[0].strokes.remove(37);
+        let action = Action::Erase {
+            page: 0,
+            items: vec![(37, removed.clone())],
+        };
+        state.bounds_dirty.set(true);
+        state.damage_stroke(&removed);
+        let previous = state.cache.take();
+        let damaged = render_state(&mut state, 640, 480, previous);
+
+        state.cache = None;
+        state.cache_camera = state.camera;
+        let fresh = render_state(&mut state, 640, 480, None);
+        assert_close(damaged, fresh, "erase damage");
+
+        // Undo it back, then damage via the action.
+        state.cache = Some(render_state(&mut state, 640, 480, None));
+        state.cache_camera = state.camera;
+        assert!(state.apply_action(&action, false));
+        state.bounds_dirty.set(true);
+        state.damage_action(&action);
+        let previous = state.cache.take();
+        let damaged = render_state(&mut state, 640, 480, previous);
+
+        state.cache = None;
+        state.cache_camera = state.camera;
+        let fresh = render_state(&mut state, 640, 480, None);
+        assert_close(damaged, fresh, "undo damage");
+    }
+
+    #[test]
+    fn grid_dots_repeat_at_the_grid_step() {
+        // The tiled pattern must place a dot at every lattice point, not just
+        // once per screen.
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "grid");
+        note.pages[0].strokes.push(Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 2.0,
+            points: vec![Point {
+                x: 500.0,
+                y: 500.0,
+                p: 0.5,
+            }],
+            shape: None,
+        });
+        state.note = Some(note);
+        state.layout = Vec::new();
+        state.width = 400;
+        state.height = 400;
+        // zoom 1.0 -> step 28 px.
+        let surface = ImageSurface::create(Format::ARgb32, 400, 400).unwrap();
+        {
+            let ctx = Context::new(&surface).unwrap();
+            state.draw_infinite_background(&ctx, 400.0, 400.0);
+        }
+        let mut surface = surface;
+        let stride = surface.stride() as usize;
+        let (w, h) = (surface.width() as usize, surface.height() as usize);
+        let data = surface.data().unwrap();
+        let dark = |x: usize, y: usize| -> bool {
+            let i = y * stride + x * 4;
+            // ARGB32 little-endian is BGRA; any dot darkens all channels.
+            data[i] < 235 && data[i + 1] < 235
+        };
+        let near = |x: usize, y: usize| (0..3).any(|dx| (0..3).any(|dy| dark(x + dx, y + dy)));
+        // Dots should appear at multiples of the 28 px step, at least twice in
+        // each direction across the frame.
+        let mut columns = 0;
+        for x in [0usize, 28, 56, 84, 112] {
+            if near(x, 0) || near(x, 28) || near(x, 56) {
+                columns += 1;
+            }
+        }
+        assert!(
+            columns >= 3,
+            "expected dots at multiples of the step, got {columns}"
+        );
+        let _ = (w, h);
     }
 
     #[test]
