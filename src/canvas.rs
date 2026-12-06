@@ -25,6 +25,10 @@ const PRESSURE_RANGE: f64 = 0.45;
 /// switches to a round join.
 const MITER_LIMIT: f64 = 2.5;
 
+/// Spacing in world units the spline is sampled at before it is outlined; fine
+/// enough that a curve stays smooth, coarse enough to keep the path small.
+const OUTLINE_SPACING: f64 = 0.75;
+
 /// Gradient stop offsets of the infinite canvas paper, innermost first.
 const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
 
@@ -3529,7 +3533,13 @@ impl State {
                                         ctx.append_path(&path.path);
                                         ctx.set_source_rgba(0.58, 0.60, 0.63, 1.0);
                                         if pressure_varies(stroke) {
-                                            let _ = ctx.fill();
+                                            // A pressure stroke caches its filled
+                                            // outline: fill it, then trace the edge
+                                            // so the ink's antialiased fringe does
+                                            // not show through the preview.
+                                            ctx.fill_preserve();
+                                            ctx.set_line_width(1.0 / zoom);
+                                            let _ = ctx.stroke();
                                         } else {
                                             ctx.set_line_width((stroke.width + 0.5).max(0.4));
                                             ctx.set_line_cap(cairo::LineCap::Round);
@@ -3591,7 +3601,12 @@ impl State {
                                     ctx.append_path(&path.path);
                                     ctx.set_source_rgba(0.20, 0.48, 0.95, 0.28);
                                     if pressure_varies(stroke) {
-                                        let _ = ctx.fill();
+                                        // Same as the eraser preview: the cached
+                                        // path is an outline, so fill it and
+                                        // trace the edge to keep the halo visible.
+                                        ctx.fill_preserve();
+                                        ctx.set_line_width(1.0 / zoom);
+                                        let _ = ctx.stroke();
                                     } else {
                                         ctx.set_line_width((stroke.width + 5.0 / zoom).max(1.0));
                                         ctx.set_line_cap(cairo::LineCap::Round);
@@ -3933,6 +3948,10 @@ pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
 /// segments of the resulting path are winding-filled as one shape, so the
 /// overlaps between the body, the caps and the sharp joins leave no seams.
 fn append_pressure_outline(ctx: &Context, points: &[Point], base: f64) {
+    // Outline the same smooth curve a fixed-width stroke is drawn with, rather
+    // than the raw samples: a fast curve would otherwise come out faceted.
+    let points = resample_spline(points, OUTLINE_SPACING);
+    let points = points.as_slice();
     // Repeated samples carry no direction, and a zero-length segment would make
     // the offset normal undefined.
     let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len());
@@ -4026,9 +4045,9 @@ fn append_pressure_outline(ctx: &Context, points: &[Point], base: f64) {
     }
     ctx.close_path();
 
-    // Round caps and rounded joins, as extra subpaths. They run the other way
-    // round from the body outline, so the nonzero fill rule adds them instead
-    // of punching holes where they overlap it.
+    // Round caps and rounded joins, as extra subpaths. In Cairo's y-down space
+    // these wind the same way as the body outline, so the nonzero fill rule adds
+    // them to it instead of punching holes where they overlap.
     for &(x, y, r) in [samples[0], samples[n - 1]].iter() {
         ctx.new_sub_path();
         ctx.arc_negative(x, y, r, 0.0, -TAU);
@@ -4037,6 +4056,60 @@ fn append_pressure_outline(ctx: &Context, points: &[Point], base: f64) {
         ctx.new_sub_path();
         ctx.arc_negative(x, y, r, 0.0, -TAU);
     }
+}
+
+/// Sample the centripetal spline the strokes are drawn with, so a pressure
+/// outline follows a smooth curve instead of the raw pointer samples.
+fn resample_spline(points: &[Point], spacing: f64) -> Vec<Point> {
+    let n = points.len();
+    if n < 3 || spacing <= 0.0 {
+        return points.to_vec();
+    }
+    let mut out: Vec<Point> = Vec::with_capacity(n * 2);
+    out.push(points[0]);
+    for i in 0..n - 1 {
+        let p0 = points[i.saturating_sub(1)];
+        let p1 = points[i];
+        let p2 = points[i + 1];
+        let p3 = points[(i + 2).min(n - 1)];
+        let (c1, c2) = centripetal_controls(p0, p1, p2, p3);
+        // The control polygon bounds the arc length well enough to pick a step.
+        let rough = (c1.0 - p1.x).hypot(c1.1 - p1.y)
+            + (c2.0 - c1.0).hypot(c2.1 - c1.1)
+            + (p2.x - c2.0).hypot(p2.y - c2.1);
+        let steps = ((rough / spacing).ceil() as usize).clamp(1, 24);
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let (x, y) = cubic_point(p1.x, p1.y, c1, c2, p2.x, p2.y, t);
+            out.push(Point {
+                x,
+                y,
+                p: p1.p + (p2.p - p1.p) * t,
+            });
+        }
+    }
+    out
+}
+
+/// Point at `t` on one cubic Bezier segment.
+fn cubic_point(
+    x0: f64,
+    y0: f64,
+    c1: (f64, f64),
+    c2: (f64, f64),
+    x1: f64,
+    y1: f64,
+    t: f64,
+) -> (f64, f64) {
+    let u = 1.0 - t;
+    let a = u * u * u;
+    let b = 3.0 * u * u * t;
+    let c = 3.0 * u * t * t;
+    let d = t * t * t;
+    (
+        a * x0 + b * c1.0 + c * c2.0 + d * x1,
+        a * y0 + b * c1.1 + c * c2.1 + d * y1,
+    )
 }
 
 /// Append a centripetal Catmull-Rom spline as cubic Beziers, one curve per
