@@ -29,6 +29,10 @@ const MITER_LIMIT: f64 = 2.5;
 /// enough that a curve stays smooth, coarse enough to keep the path small.
 const OUTLINE_SPACING: f64 = 0.75;
 
+/// How many undo steps are kept. Ink actions are small, but a long session
+/// would otherwise grow the stack without limit.
+const UNDO_LIMIT: usize = 400;
+
 /// Gradient stop offsets of the infinite canvas paper, innermost first.
 const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
 
@@ -248,6 +252,16 @@ struct CachedPdf {
     surface: ImageSurface,
 }
 
+/// Which pages a save has to write. `All` covers changes that are not about one
+/// page's ink — a fresh note, a page added or removed — where the save cannot
+/// tell which rows are stale.
+#[derive(Default)]
+enum Changed {
+    #[default]
+    All,
+    Pages(HashSet<usize>),
+}
+
 struct State {
     note: Option<Note>,
     pdf: Option<PdfDoc>,
@@ -297,6 +311,8 @@ struct State {
     /// Lets committing a stroke repaint just that stroke instead of the whole
     /// visible scene.
     damage: Option<Rect>,
+    /// Pages whose ink changed since the last successful save.
+    changed: Changed,
     path_cache: HashMap<u64, CachedPath>,
     /// World-space bounds per stroke id, rebuilt when the ink changes. Keeps
     /// eraser/selection hit testing from re-walking every point each move.
@@ -349,6 +365,7 @@ impl State {
             background: None,
             grid_tile: None,
             damage: None,
+            changed: Changed::All,
             path_cache: HashMap::new(),
             bounds_cache: RefCell::new(HashMap::new()),
             bounds_dirty: Cell::new(true),
@@ -503,6 +520,55 @@ impl State {
         }
     }
 
+    /// Record that the ink of `page` changed and has to be written next time.
+    fn mark_page_changed(&mut self, page: usize) {
+        if let Changed::Pages(pages) = &mut self.changed {
+            pages.insert(page);
+        }
+    }
+
+    /// Record a change the save cannot pin to one page's ink.
+    fn mark_all_changed(&mut self) {
+        self.changed = Changed::All;
+    }
+
+    /// Record the page an action touched, so undo and redo only dirty that one.
+    fn mark_action_changed(&mut self, action: &Action) {
+        match action {
+            Action::AddStroke { page, .. }
+            | Action::Erase { page, .. }
+            | Action::AddStrokes { page, .. }
+            | Action::MoveStrokes { page, .. }
+            | Action::RecolorStrokes { page, .. } => self.mark_page_changed(*page),
+            Action::AddPage { .. } => self.mark_all_changed(),
+        }
+    }
+
+    /// Pages a save has to write: `None` when it cannot tell and the whole note
+    /// has to be rewritten.
+    fn changed_pages(&self) -> Option<Vec<usize>> {
+        let Changed::Pages(dirty) = &self.changed else {
+            return None;
+        };
+        let mut list: Vec<usize> = dirty.iter().copied().collect();
+        list.sort_unstable();
+        Some(list)
+    }
+
+    /// Forget the pending changes once they are on disk.
+    fn mark_saved(&mut self) {
+        self.changed = Changed::Pages(HashSet::new());
+    }
+
+    /// Record an undoable action, dropping the oldest step once the stack is
+    /// full.
+    fn push_undo(&mut self, action: Action) {
+        if self.undo.len() >= UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(action);
+    }
+
     /// The visible region in world coordinates.
     fn view_bounds(&self) -> Rect {
         let z = self.camera.zoom;
@@ -557,7 +623,8 @@ impl State {
             previous,
         };
         self.damage_action(&action);
-        self.undo.push(action);
+        self.mark_page_changed(page);
+        self.push_undo(action);
         self.redo.clear();
         true
     }
@@ -1228,6 +1295,7 @@ impl Canvas {
             s.layout = note.as_ref().map(|n| n.layout()).unwrap_or_default();
             s.note = note;
             s.pdf = pdf;
+            s.mark_all_changed();
             s.undo.clear();
             s.redo.clear();
             s.clear_selection();
@@ -1269,6 +1337,34 @@ impl Canvas {
         self.state.borrow().note.is_some()
     }
 
+    /// Id of the open note, without cloning the note itself.
+    pub fn note_id(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .note
+            .as_ref()
+            .map(|note| note.id.clone())
+    }
+
+    /// Write the open note through `save`, touching only the pages whose ink
+    /// changed since the last successful save. `None` when no note is open.
+    pub fn save_note<F>(&self, save: F) -> Option<Result<(), String>>
+    where
+        F: FnOnce(&Note, &[usize]) -> Result<(), String>,
+    {
+        let mut s = self.state.borrow_mut();
+        let note = s.note.as_ref()?;
+        let pages: Vec<usize> = match s.changed_pages() {
+            Some(list) => list,
+            None => (0..note.pages.len()).collect(),
+        };
+        let result = save(note, &pages);
+        if result.is_ok() {
+            s.mark_saved();
+        }
+        Some(result)
+    }
+
     pub fn set_title(&self, title: &str) {
         let mut s = self.state.borrow_mut();
         if let Some(note) = &mut s.note {
@@ -1289,7 +1385,7 @@ impl Canvas {
             note.touch();
             let index = note.pages.len() - 1;
             s.layout = note.layout();
-            s.undo.push(Action::AddPage { index });
+            s.push_undo(Action::AddPage { index });
             s.redo.clear();
             s.cache_dirty = true;
             s.go_to_page(index);
@@ -1314,6 +1410,7 @@ impl Canvas {
             if ok {
                 s.bounds_dirty.set(true);
                 s.damage_action(&action);
+                s.mark_action_changed(&action);
                 s.redo.push(action);
                 if let Some(note) = &mut s.note {
                     note.touch();
@@ -1342,7 +1439,8 @@ impl Canvas {
             if ok {
                 s.bounds_dirty.set(true);
                 s.damage_action(&action);
-                s.undo.push(action);
+                s.mark_action_changed(&action);
+                s.push_undo(action);
                 if let Some(note) = &mut s.note {
                     note.touch();
                 }
@@ -1489,7 +1587,8 @@ impl Canvas {
                 page_data.strokes.push(stroke);
             }
             note.touch();
-            s.undo.push(Action::AddStrokes { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStrokes { page, items });
             s.redo.clear();
             s.selection = ids;
             s.selection_page = Some(page);
@@ -1528,7 +1627,8 @@ impl Canvas {
             }
             page_data.strokes.retain(|stroke| !ids.contains(&stroke.id));
             note.touch();
-            s.undo.push(Action::Erase { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::Erase { page, items });
             s.redo.clear();
             s.clear_selection();
             s.invalidate_ink();
@@ -2210,6 +2310,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             ids: _,
             originals,
         } => {
+            let page_index = *page;
             let mut dx = wx - start.0;
             let mut dy = wy - start.1;
             let threshold = 2.5 / s.camera.zoom;
@@ -2217,7 +2318,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 return;
             }
             *moved = true;
-            if let Some(rect) = s.layout.get(*page).copied() {
+            if let Some(rect) = s.layout.get(page_index).copied() {
                 if let Some(bounds) = originals
                     .iter()
                     .filter_map(|(_, stroke)| stroke_bounds(stroke))
@@ -2229,7 +2330,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             *delta = (dx, dy);
             let zoom = s.camera.zoom;
             if let Some(note) = &mut s.note {
-                if let Some(page_data) = note.pages.get_mut(*page) {
+                if let Some(page_data) = note.pages.get_mut(page_index) {
                     let mut moved = Vec::with_capacity(originals.len());
                     // Both the position the stroke has in the cache and the one
                     // it is about to take have to be repainted. Only damaging
@@ -2264,6 +2365,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     for rect in damage {
                         s.damage_world(rect);
                     }
+                    s.mark_page_changed(page_index);
                     s.bounds_dirty.set(true);
                 }
             } else {
@@ -2301,7 +2403,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             page_data.strokes.push(stroke.clone());
             note.touch();
             let added = stroke.clone();
-            s.undo.push(Action::AddStroke {
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
@@ -2360,7 +2463,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                 }
             }
             s.bounds_dirty.set(true);
-            s.undo.push(Action::Erase { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::Erase { page, items });
             s.redo.clear();
             match damage {
                 Some(d) => s.damage_world(d),
@@ -2409,7 +2513,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             page_data.strokes.push(stroke.clone());
             note.touch();
             let added = stroke.clone();
-            s.undo.push(Action::AddStroke {
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
@@ -2472,7 +2577,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             if let Some(note) = &mut s.note {
                 note.touch();
             }
-            s.undo.push(Action::MoveStrokes {
+            s.mark_page_changed(page);
+            s.push_undo(Action::MoveStrokes {
                 page,
                 ids,
                 dx: delta.0,
@@ -4712,6 +4818,71 @@ mod tests {
             }
         }
         surface
+    }
+
+    fn three_page_note() -> State {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "dirty pages");
+        note.add_page();
+        note.add_page();
+        state.layout = note.layout();
+        state.note = Some(note);
+        state
+    }
+
+    #[test]
+    fn drawing_marks_only_the_page_it_touched() {
+        let mut state = three_page_note();
+        // A note that was just saved has nothing to write.
+        state.mark_saved();
+        assert_eq!(state.changed_pages(), Some(Vec::new()));
+
+        let rect = state.layout[1];
+        pointer_down(&mut state, rect.x + 20.0, rect.y + 20.0, 0.5, false);
+        pointer_move(&mut state, rect.x + 60.0, rect.y + 40.0, 0.5);
+        assert!(pointer_up(&mut state, rect.x + 60.0, rect.y + 40.0, 0.5));
+
+        assert_eq!(
+            state.changed_pages(),
+            Some(vec![1]),
+            "only the page that got ink should be written"
+        );
+    }
+
+    #[test]
+    fn undo_and_page_changes_ask_for_more_than_one_page() {
+        let mut state = three_page_note();
+        state.mark_saved();
+        // Undo of a stroke only needs the page it belongs to.
+        state.mark_action_changed(&Action::Erase {
+            page: 2,
+            items: Vec::new(),
+        });
+        assert_eq!(state.changed_pages(), Some(vec![2]));
+
+        // A new page shifts the rows a save has to write.
+        state.mark_action_changed(&Action::AddPage { index: 3 });
+        assert_eq!(state.changed_pages(), None, "adding a page rewrites all");
+    }
+
+    #[test]
+    fn a_loaded_note_rewrites_every_page() {
+        let state = three_page_note();
+        assert_eq!(state.changed_pages(), None);
+    }
+
+    #[test]
+    fn undo_stack_stops_growing_at_its_limit() {
+        let mut state = State::new();
+        for index in 0..UNDO_LIMIT + 25 {
+            state.push_undo(Action::AddPage { index });
+        }
+        assert_eq!(state.undo.len(), UNDO_LIMIT);
+        // The oldest steps are the ones that go.
+        match state.undo.first() {
+            Some(Action::AddPage { index }) => assert_eq!(*index, 25),
+            _ => panic!("unexpected action at the bottom of the stack"),
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::time::Duration;
@@ -14,12 +14,18 @@ use libadwaita::prelude::*;
 
 use crate::canvas::{Canvas, Tool, ViewInfo};
 use crate::model::{
-    now_secs, Note, NoteKind, NoteMeta, Page, ShapeKind, ToolSettings, ERASER_SIZE_RANGE,
+    now_secs, Note, NoteKind, NoteMeta, ShapeKind, ToolSettings, ERASER_SIZE_RANGE,
     HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::store::Store;
 
+/// Writing stops for this long and the note is saved, so a burst of strokes
+/// costs one save instead of one write per stroke.
+const AUTOSAVE_DEBOUNCE_SECONDS: u32 = 4;
+
+/// Backstop for anything the debounce missed, such as a change that never
+/// reaches `mark_dirty`.
 const AUTOSAVE_SECONDS: u32 = 60;
 
 const PEN_COLORS: [(&str, &str); 6] = [
@@ -237,8 +243,8 @@ struct AppState {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
-    pending: HashMap<String, Note>,
-    saved_pages: HashMap<String, Vec<Page>>,
+    /// Ids of notes with unsaved changes.
+    pending: HashSet<String>,
     rebuilding: bool,
     adjusting: bool,
     syncing_toggle: bool,
@@ -260,8 +266,7 @@ impl AppState {
             highlighter_size: settings.highlighter_size,
             eraser_size: settings.eraser_size,
             shape_kind: ShapeKind::Line,
-            pending: HashMap::new(),
-            saved_pages: HashMap::new(),
+            pending: HashSet::new(),
             rebuilding: false,
             adjusting: false,
             syncing_toggle: false,
@@ -308,6 +313,8 @@ struct App {
     add_page_btn: gtk::Button,
     store: RefCell<Store>,
     state: RefCell<AppState>,
+    /// Pending autosave, cancelled and restarted on every change.
+    autosave: Cell<Option<glib::SourceId>>,
 }
 
 pub fn build(application: &adw::Application) {
@@ -531,6 +538,7 @@ pub fn build(application: &adw::Application) {
         add_page_btn,
         store: RefCell::new(store),
         state: RefCell::new(AppState::new(stored_settings)),
+        autosave: Cell::new(None),
     });
 
     app.wire();
@@ -772,15 +780,11 @@ impl App {
             self.canvas.set_callbacks(
                 move || {
                     if let Some(app) = weak.upgrade() {
-                        // One deep clone per commit: the save snapshot. Row and
-                        // header updates read the note in place.
-                        app.canvas.with_note(|note| {
-                            app.update_row(note);
-                            app.update_header(note);
-                        });
-                        if let Some(note) = app.canvas.note() {
-                            app.queue_save(note);
-                        }
+                        // Row and header updates read the note in place; the
+                        // save reads it again when it runs, so a stroke never
+                        // clones the whole note.
+                        app.canvas.with_note(|note| app.update_row(note));
+                        app.mark_dirty();
                     }
                 },
                 move |info| {
@@ -1055,8 +1059,8 @@ impl App {
             });
         }
 
-        // Autosave once a minute. Changes remain in memory until then;
-        // manual save, note switching, and window close flush immediately.
+        // Backstop: normally the debounced save has already written everything.
+        // Manual save, note switching, and window close flush immediately too.
         {
             let weak = Rc::downgrade(self);
             glib::timeout_add_seconds_local(AUTOSAVE_SECONDS, move || {
@@ -1716,12 +1720,6 @@ impl App {
             st.active_kind = Some(note.kind);
         }
         self.canvas.set_note(Some(note.clone()), pdf);
-        if let Some(current) = self.canvas.note() {
-            self.state
-                .borrow_mut()
-                .saved_pages
-                .insert(current.id.clone(), current.pages.clone());
-        }
         self.update_header(&note);
         self.update_view(self.canvas.view_info());
         self.stack.set_visible_child_name("canvas");
@@ -1897,63 +1895,100 @@ impl App {
         self.note_list.unselect_all();
     }
 
-    fn queue_save(&self, note: Note) {
+    /// Remember that the open note has unsaved changes, and (re)start the
+    /// debounce so a burst of strokes is written as one save.
+    fn mark_dirty(self: &Rc<Self>) {
+        let Some(id) = self.canvas.note_id() else {
+            return;
+        };
+        self.state.borrow_mut().pending.insert(id);
+        self.refresh_save_state();
+        self.schedule_autosave();
+    }
+
+    /// Save a few seconds after the writing stops.
+    fn schedule_autosave(self: &Rc<Self>) {
+        if let Some(source) = self.autosave.take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_seconds_local_once(AUTOSAVE_DEBOUNCE_SECONDS, move || {
+            if let Some(app) = weak.upgrade() {
+                app.autosave.take();
+                app.flush_saves();
+            }
+        });
+        self.autosave.set(Some(source));
+    }
+
+    /// Whether the open note has changes that are not on disk yet.
+    fn has_pending_changes(&self) -> bool {
         self.state
-            .borrow_mut()
-            .pending
-            .insert(note.id.clone(), note);
+            .try_borrow()
+            .map(|st| !st.pending.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The save button only lights up when there is something to write, and the
+    /// header marks the note as unsaved.
+    fn refresh_save_state(&self) {
+        let has_note = self
+            .state
+            .try_borrow()
+            .map(|st| st.active_id.is_some())
+            .unwrap_or(false);
+        let dirty = self.has_pending_changes();
+        self.save_btn.set_sensitive(has_note && dirty);
+        self.canvas.with_note(|note| self.update_header(note));
     }
 
     fn save_now(self: &Rc<Self>) {
-        let had_changes = !self.state.borrow().pending.is_empty();
+        if !self.has_pending_changes() {
+            self.toast("保存する変更はありません");
+            return;
+        }
         if self.flush_saves() {
-            if had_changes {
-                self.toast("保存しました");
-            } else {
-                self.toast("保存する変更はありません");
-            }
+            self.toast("保存しました");
         }
     }
 
-    /// Write pending notes. Returns true when everything was saved.
+    /// Write the notes with pending changes. Returns true when everything was
+    /// written.
     fn flush_saves(&self) -> bool {
-        let pending: Vec<Note> = {
+        let pending: Vec<String> = {
             let mut st = self.state.borrow_mut();
             if st.pending.is_empty() {
                 return true;
             }
-            st.pending.drain().map(|(_, note)| note).collect()
+            st.pending.drain().collect()
         };
         let mut ok = true;
-        let mut failed = Vec::new();
         let mut error_message = None;
-        for note in pending {
-            let saved = self.state.borrow().saved_pages.get(&note.id).cloned();
-            let dirty = dirty_page_indices(saved.as_deref(), &note.pages);
-            match self.store.borrow().save(&note, &dirty) {
-                Ok(()) => {
-                    self.state
-                        .borrow_mut()
-                        .saved_pages
-                        .insert(note.id.clone(), note.pages.clone());
-                    self.update_row(&note);
+        for id in pending {
+            // Switching notes flushes first, so a pending note that is not open
+            // has already been written.
+            if self.canvas.note_id().as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            let saved = self
+                .canvas
+                .save_note(|note, pages| self.store.borrow().save(note, pages));
+            match saved {
+                Some(Ok(())) => {
+                    self.canvas.with_note(|note| self.update_row(note));
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     ok = false;
                     error_message = Some(error);
-                    failed.push(note);
+                    self.state.borrow_mut().pending.insert(id);
                 }
-            }
-        }
-        if !failed.is_empty() {
-            let mut st = self.state.borrow_mut();
-            for note in failed {
-                st.pending.insert(note.id.clone(), note);
+                None => {}
             }
         }
         if let Some(error) = error_message {
             self.toast(&error);
         }
+        self.refresh_save_state();
         ok
     }
 
@@ -1965,7 +2000,8 @@ impl App {
         self.zoom_pill.set_visible(has_note);
         self.undo_btn.set_sensitive(info.can_undo);
         self.redo_btn.set_sensitive(info.can_redo);
-        self.save_btn.set_sensitive(has_note);
+        self.save_btn
+            .set_sensitive(has_note && self.has_pending_changes());
 
         let show_pages = has_note && info.kind != Some(NoteKind::Infinite);
         self.page_pill.set_visible(show_pages);
@@ -1991,11 +2027,14 @@ impl App {
         } else {
             note.title.as_str()
         };
-        let subtitle = match note.kind {
+        let mut subtitle = match note.kind {
             NoteKind::Infinite => "無限キャンバス".to_string(),
             NoteKind::Paged => format!("ページノート · {}ページ", note.pages.len()),
             NoteKind::Pdf => format!("PDF · {}ページ", note.pages.len()),
         };
+        if self.has_pending_changes() {
+            subtitle.push_str(" · 未保存");
+        }
         self.window_title.set_title(title);
         self.window_title.set_subtitle(&subtitle);
         self.window.set_title(Some(&format!("{title} — Sumi")));
@@ -2207,11 +2246,8 @@ impl App {
                 text.trim().to_string()
             };
             app.canvas.set_title(&title);
-            if let Some(note) = app.canvas.note() {
-                app.update_header(&note);
-                app.update_row(&note);
-                app.queue_save(note);
-            }
+            app.canvas.with_note(|note| app.update_row(note));
+            app.mark_dirty();
             app.canvas.area.grab_focus();
         });
         dialog.present(Some(&self.window));
@@ -2249,7 +2285,6 @@ impl App {
             {
                 let mut st = app.state.borrow_mut();
                 st.pending.remove(&id);
-                st.saved_pages.remove(&id);
                 st.metas.retain(|m| m.id != id);
                 st.active_id = None;
                 st.active_kind = None;
@@ -2393,17 +2428,6 @@ fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     button
 }
 
-fn dirty_page_indices(saved: Option<&[Page]>, pages: &[Page]) -> Vec<usize> {
-    match saved {
-        Some(old) => pages
-            .iter()
-            .enumerate()
-            .filter_map(|(index, page)| (old.get(index) != Some(page)).then_some(index))
-            .collect(),
-        None => (0..pages.len()).collect(),
-    }
-}
-
 fn text_focus(window: &impl IsA<gtk::Window>) -> bool {
     let window: &gtk::Window = window.upcast_ref();
     let mut widget = gtk::prelude::GtkWindowExt::focus(window);
@@ -2419,40 +2443,6 @@ fn text_focus(window: &impl IsA<gtk::Window>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Point, Stroke, StrokeTool};
-
-    fn page_with_x(x: f64) -> Page {
-        Page {
-            strokes: vec![Stroke {
-                id: 1,
-                tool: StrokeTool::Pen,
-                color: "#000000".into(),
-                width: 3.0,
-                points: vec![Point { x, y: 1.0, p: 0.5 }],
-                shape: None,
-            }],
-        }
-    }
-
-    #[test]
-    fn only_changed_pages_are_dirty() {
-        let a = page_with_x(1.0);
-        let b = page_with_x(2.0);
-        let c = page_with_x(3.0);
-        assert_eq!(
-            dirty_page_indices(Some(&[a.clone(), b.clone()]), &[a.clone(), c.clone()]),
-            vec![1]
-        );
-        assert_eq!(
-            dirty_page_indices(Some(&[a.clone()]), &[a.clone(), b.clone()]),
-            vec![1]
-        );
-        assert_eq!(
-            dirty_page_indices(None, &[a.clone(), b.clone()]),
-            vec![0, 1]
-        );
-        assert!(dirty_page_indices(Some(&[a.clone(), b.clone()]), &[a]).is_empty());
-    }
 
     #[test]
     fn palette_colour_reaches_the_tools_that_draw() {
