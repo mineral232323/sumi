@@ -3084,7 +3084,7 @@ impl State {
             ctx.save();
             ctx.translate(self.camera.tx, self.camera.ty);
             ctx.scale(self.camera.zoom, self.camera.zoom);
-            self.draw_page_strokes(ctx, 0, Some(view));
+            self.draw_page_strokes(ctx, 0, Some(view), dark);
             ctx.restore();
         } else {
             if dark {
@@ -3270,7 +3270,7 @@ impl State {
             w: (view.x + view.w).min(rect.x + rect.w) - view.x.max(rect.x),
             h: (view.y + view.h).min(rect.y + rect.h) - view.y.max(rect.y),
         };
-        self.draw_page_strokes(ctx, index, Some(ink_view));
+        self.draw_page_strokes(ctx, index, Some(ink_view), false);
         ctx.restore();
 
         // Hairline border.
@@ -3434,7 +3434,13 @@ impl State {
     }
 
     #[allow(unused_must_use)]
-    fn draw_page_strokes(&mut self, ctx: &Context, page: usize, view: Option<Rect>) {
+    fn draw_page_strokes(
+        &mut self,
+        ctx: &Context,
+        page: usize,
+        view: Option<Rect>,
+        dark_canvas: bool,
+    ) {
         self.ensure_page_paths(page, view);
         let Some(note) = &self.note else {
             return;
@@ -3449,7 +3455,7 @@ impl State {
                         continue;
                     }
                 }
-                paint_stroke(ctx, stroke, &cached.path, 1.0);
+                paint_stroke(ctx, stroke, &cached.path, 1.0, dark_canvas);
             }
         }
     }
@@ -3517,7 +3523,7 @@ impl State {
                     self.scratch_ctx.new_path();
                     build_live_stroke_path(&self.scratch_ctx, &stroke);
                     if let Ok(path) = self.scratch_ctx.copy_path() {
-                        paint_stroke(ctx, &stroke, &path, 1.0);
+                        paint_stroke(ctx, &stroke, &path, 1.0, infinite && style_is_dark());
                     }
                 }
                 LiveItem::Erase(hit) => {
@@ -3692,8 +3698,26 @@ impl State {
     }
 }
 
-fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64) {
+/// Ink for the dark infinite canvas. A near-black pen would disappear into the
+/// dark paper, so dark ink is drawn light there. Only the rendering changes: the
+/// stored colour stays as it is, so light mode, page notes and the PDF export
+/// (which prints on white paper) are unaffected.
+fn ink_on_dark_canvas(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma > 0.35 {
+        (r, g, b)
+    } else {
+        (1.0 - r, 1.0 - g, 1.0 - b)
+    }
+}
+
+fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool) {
     let (r, g, b) = hex_to_cairo(&stroke.color);
+    let (r, g, b) = if dark_canvas {
+        ink_on_dark_canvas(r, g, b)
+    } else {
+        (r, g, b)
+    };
     if stroke.tool == StrokeTool::Highlighter {
         ctx.set_source_rgba(r, g, b, 0.30 * alpha);
     } else {
@@ -3706,8 +3730,8 @@ fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64) {
 
 /// Paint a built path. A pressure-varying stroke stores its filled outline, so
 /// it is filled rather than stroked.
-fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64) {
-    set_stroke_style(ctx, stroke, alpha);
+fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_canvas: bool) {
+    set_stroke_style(ctx, stroke, alpha, dark_canvas);
     ctx.new_path();
     ctx.append_path(path);
     if pressure_varies(stroke) {
@@ -3720,7 +3744,8 @@ fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64) {
 /// Draw a stroke directly in the context's current user space. Used by the PDF
 /// export, which builds the page transform instead of a cache path.
 pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
-    set_stroke_style(ctx, stroke, alpha);
+    // Exports always land on white paper.
+    set_stroke_style(ctx, stroke, alpha, false);
     ctx.new_path();
     build_stroke_path(ctx, stroke);
     if pressure_varies(stroke) {
@@ -4486,6 +4511,72 @@ mod tests {
     }
 
     #[test]
+    fn dark_ink_is_drawn_light_on_the_dark_canvas() {
+        // `#23262b` is the default pen colour; against the dark infinite canvas
+        // it used to be invisible.
+        let (r, g, b) = hex_to_cairo("#23262b");
+        let (r, g, b) = ink_on_dark_canvas(r, g, b);
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        assert!(luma > 0.8, "dark ink only reached {luma}");
+
+        // A colour that already reads on dark paper is left alone.
+        let (r, g, b) = hex_to_cairo("#f2c94c");
+        assert_eq!(ink_on_dark_canvas(r, g, b), (r, g, b));
+    }
+
+    #[test]
+    fn a_default_black_stroke_stays_visible_on_the_dark_canvas() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "dark ink");
+        note.pages[0].strokes.push(Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#23262b".into(),
+            width: 6.0,
+            points: vec![
+                Point {
+                    x: 10.0,
+                    y: 50.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 90.0,
+                    y: 50.0,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+        });
+        state.note = Some(note);
+        let background = infinite_palette(true).stops[2];
+
+        let mut on_dark = ImageSurface::create(Format::ARgb32, 100, 100).unwrap();
+        {
+            let ctx = Context::new(&on_dark).unwrap();
+            ctx.set_source_rgb(background.0, background.1, background.2);
+            ctx.paint().unwrap();
+            state.draw_page_strokes(&ctx, 0, None, true);
+        }
+        let mut on_light = ImageSurface::create(Format::ARgb32, 100, 100).unwrap();
+        {
+            let ctx = Context::new(&on_light).unwrap();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            ctx.paint().unwrap();
+            state.draw_page_strokes(&ctx, 0, None, false);
+        }
+        let ink_on_dark = luminance(&mut on_dark, 50, 50);
+        let ink_on_light = luminance(&mut on_light, 50, 50);
+        assert!(
+            ink_on_dark > 180,
+            "the stroke reads {ink_on_dark} against dark paper"
+        );
+        assert!(
+            ink_on_light < 80,
+            "the same stroke should still be dark on light paper, got {ink_on_light}"
+        );
+    }
+
+    #[test]
     fn infinite_canvas_follows_the_theme() {
         // Dark mode used to leave the infinite canvas cream, which is glaring.
         let mut light_state = State::new();
@@ -4611,7 +4702,7 @@ mod tests {
         let surface = ImageSurface::create(Format::A8, size, size).unwrap();
         {
             let ctx = Context::new(&surface).unwrap();
-            set_stroke_style(&ctx, stroke, 1.0);
+            set_stroke_style(&ctx, stroke, 1.0, false);
             ctx.new_path();
             build_stroke_path(&ctx, stroke);
             if pressure_varies(stroke) {
