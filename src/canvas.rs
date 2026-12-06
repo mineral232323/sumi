@@ -2223,11 +2223,20 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 }
             }
             *delta = (dx, dy);
+            let zoom = s.camera.zoom;
             if let Some(note) = &mut s.note {
                 if let Some(page_data) = note.pages.get_mut(*page) {
                     let mut moved = Vec::with_capacity(originals.len());
+                    // Both the position the stroke has in the cache and the one
+                    // it is about to take have to be repainted. Only damaging
+                    // the drag origin would leave the previous frame's position
+                    // behind whenever the drag doubles back.
+                    let mut damage: Vec<Rect> = Vec::with_capacity(originals.len() * 2);
                     for (index, original) in originals.iter() {
                         if let Some(stroke) = page_data.strokes.get_mut(*index) {
+                            if let Some(rect) = stroke_damage_bounds(stroke, zoom) {
+                                damage.push(rect);
+                            }
                             stroke.points = original
                                 .points
                                 .iter()
@@ -2237,6 +2246,9 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                                     p: point.p,
                                 })
                                 .collect();
+                            if let Some(rect) = stroke_damage_bounds(stroke, zoom) {
+                                damage.push(rect);
+                            }
                             moved.push(stroke.clone());
                         }
                     }
@@ -2245,15 +2257,6 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     for stroke in &moved {
                         s.path_cache.remove(&stroke.id);
                     }
-                    // A fast drag can jump far from the previous frame, so the
-                    // spot the selection left behind is repainted along with
-                    // the new one.
-                    let zoom = s.camera.zoom;
-                    let damage: Vec<Rect> = moved
-                        .iter()
-                        .chain(originals.iter().map(|(_, stroke)| stroke))
-                        .filter_map(|stroke| stroke_damage_bounds(stroke, zoom))
-                        .collect();
                     for rect in damage {
                         s.damage_world(rect);
                     }
@@ -4578,6 +4581,23 @@ mod tests {
         assert!(
             damage.x + damage.w >= 210.0 && damage.y + damage.h >= 210.0,
             "damage {damage:?} misses the stroke's new position at 210,210"
+        );
+
+        // Dragging back the other way must repaint the position of the previous
+        // frame, not just the drag origin: otherwise the stroke stays painted
+        // at 210,210 for good.
+        state.damage = None;
+        pointer_move(&mut state, 25.0, 25.0, 0.5);
+        let damage = state.damage.expect("a move should damage the canvas");
+        assert!(
+            damage.x + damage.w >= 210.0 && damage.y + damage.h >= 210.0,
+            "damage {damage:?} misses the previous frame's position at 210,210"
+        );
+        let stroke = &state.note.as_ref().unwrap().pages[0].strokes[0];
+        assert!((stroke.points[0].x - 20.0).abs() < 1e-9);
+        assert!(
+            stroke.points[0].x + 5.0 >= damage.x && stroke.points[0].x <= damage.x + damage.w,
+            "damage {damage:?} misses where the stroke went"
         );
     }
 
