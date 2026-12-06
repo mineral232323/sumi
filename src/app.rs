@@ -344,19 +344,20 @@ pub fn build(application: &adw::Application) {
 
     let (zoom_pill, zoom_label) = build_zoom_pill();
 
-    // The toolbar and the zoom pill are both anchored to the bottom edge. They
-    // are stacked in two rows rather than sharing one, so the toolbar growing
-    // (shape picker, palettes) can never run into the pill at narrow widths.
-    // The pill is 18 px from the bottom and about 46 px tall, so the toolbar
-    // sits above it.
+    // The toolbar and the zoom pill are both anchored to the bottom edge. A wide
+    // window keeps them on one row; below NARROW_WIDTH they are stacked, because
+    // a toolbar that grows (shape picker, palettes) would otherwise run into the
+    // pill. The pill is 18 px from the bottom and about 46 px tall, so the
+    // stacked toolbar sits above it.
     const ZOOM_PILL_ROW: i32 = 18 + 46;
+    const NARROW_WIDTH: f64 = 1400.0;
     zoom_pill.set_halign(gtk::Align::End);
     zoom_pill.set_valign(gtk::Align::End);
     zoom_pill.set_margin_end(18);
     zoom_pill.set_margin_bottom(18);
     toolbar.root.set_halign(gtk::Align::Center);
     toolbar.root.set_valign(gtk::Align::End);
-    toolbar.root.set_margin_bottom(ZOOM_PILL_ROW + 8);
+    toolbar.root.set_margin_bottom(22);
 
     let wheel = ToolWheel::new();
 
@@ -489,6 +490,20 @@ pub fn build(application: &adw::Application) {
     breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
     breakpoint.add_setter(&split, "show-sidebar", Some(&false.to_value()));
     window.add_breakpoint(breakpoint);
+
+    // Narrow windows stack the zoom pill under the toolbar so the two cannot
+    // overlap; wide ones keep the toolbar on the bottom edge.
+    let stacked = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        NARROW_WIDTH,
+        adw::LengthUnit::Px,
+    ));
+    stacked.add_setter(
+        &toolbar.root,
+        "margin-bottom",
+        Some(&(ZOOM_PILL_ROW + 8).to_value()),
+    );
+    window.add_breakpoint(stacked);
 
     let app = Rc::new(App {
         window,
