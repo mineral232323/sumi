@@ -2,8 +2,8 @@ use std::path::Path;
 
 use cairo::{Context, PdfSurface};
 
-use crate::canvas::{draw_stroke, page_content_bounds};
-use crate::model::{Note, NoteKind, Rect, A4_RATIO, PAGE_WIDTH};
+use crate::canvas::{draw_paper_pattern, draw_stroke, page_content_bounds};
+use crate::model::{Note, NoteKind, PaperPattern, Rect, A4_RATIO, PAGE_WIDTH};
 use crate::pdf::PdfDoc;
 
 const A4_WIDTH_PT: f64 = 595.276;
@@ -133,6 +133,21 @@ fn draw_page(ctx: &Context, note: &Note, pdf: Option<&PdfDoc>, index: usize, g: 
     }
     let _ = ctx.restore();
 
+    // The printed paper the page is written on, so a ruled or squared sheet
+    // stays a ruled or squared sheet on paper.
+    if let Some(page) = note.pages.get(index) {
+        if note.kind == NoteKind::Paged && page.pattern != PaperPattern::Blank {
+            if let Some(rect) = note.layout().get(index).copied() {
+                let _ = ctx.save();
+                ctx.translate(g.offset.0, g.offset.1);
+                ctx.scale(g.scale.0, g.scale.1);
+                ctx.translate(-g.origin.0, -g.origin.1);
+                draw_paper_pattern(ctx, rect, page.pattern);
+                let _ = ctx.restore();
+            }
+        }
+    }
+
     // Handwriting on top.
     let Some(page) = note.pages.get(index) else {
         return;
@@ -150,7 +165,8 @@ fn draw_page(ctx: &Context, note: &Note, pdf: Option<&PdfDoc>, index: usize, g: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Note, NoteKind, Point, Stroke, StrokeTool};
+    use crate::model::{Note, NoteKind, PaperPattern, Point, Stroke, StrokeTool};
+    use cairo::{Context, Format, ImageSurface};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let unique = format!(
@@ -220,6 +236,44 @@ mod tests {
         assert!((w - A4_WIDTH_PT).abs() < 1.0, "width {w}");
         assert!((h - A4_HEIGHT_PT).abs() < 1.0, "height {h}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// White pixels are paper; anything darker is something that was printed
+    /// or written on it.
+    fn printed_pixels(note_path: &std::path::Path) -> usize {
+        let doc = PdfDoc::open(note_path).expect("reopen pdf");
+        let mut surface = ImageSurface::create(Format::ARgb32, 300, 424).expect("surface");
+        {
+            let ctx = Context::new(&surface).expect("ctx");
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.paint();
+            assert!(doc.render_into(0, &ctx, 300.0, 424.0));
+        }
+        surface.flush();
+        let data = surface.data().expect("pixels");
+        data.iter().filter(|byte| **byte < 250).count()
+    }
+
+    #[test]
+    fn a_ruled_page_exports_its_printed_lines() {
+        let mut blank = Note::new(NoteKind::Paged, "白紙");
+        blank.pages[0].pattern = PaperPattern::Blank;
+        let blank_path = temp_path("blank");
+        export(&blank, None, &blank_path).expect("export blank");
+        let blank_pixels = printed_pixels(&blank_path);
+
+        let mut ruled = Note::new(NoteKind::Paged, "罫線");
+        ruled.pages[0].pattern = PaperPattern::Ruled;
+        let ruled_path = temp_path("ruled");
+        export(&ruled, None, &ruled_path).expect("export ruled");
+        let ruled_pixels = printed_pixels(&ruled_path);
+
+        assert!(
+            ruled_pixels > blank_pixels + 200,
+            "ruled page printed {ruled_pixels} pixels, blank {blank_pixels}"
+        );
+        let _ = std::fs::remove_file(&blank_path);
+        let _ = std::fs::remove_file(&ruled_path);
     }
 
     #[test]

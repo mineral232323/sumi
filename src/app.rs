@@ -15,8 +15,8 @@ use libadwaita::prelude::*;
 
 use crate::canvas::{Canvas, Tool, ViewInfo};
 use crate::model::{
-    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PenPreset, SavedView, ShapeKind,
-    ToolSettings, ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PaperPattern, PaperSize, PenPreset,
+    SavedView, ShapeKind, ToolSettings, ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::store::Store;
@@ -333,7 +333,7 @@ struct App {
     toolbar: Toolbar,
     page_pill: gtk::Box,
     zoom_pill: gtk::Box,
-    page_label: gtk::Label,
+    page_label: gtk::Button,
     zoom_label: gtk::Button,
     prev_btn: gtk::Button,
     next_btn: gtk::Button,
@@ -794,7 +794,7 @@ fn separator() -> gtk::Separator {
     sep
 }
 
-fn build_page_pill() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button, gtk::Button) {
+fn build_page_pill() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Button, gtk::Button) {
     let pill = gtk::Box::new(Orientation::Horizontal, 2);
     pill.add_css_class("sumi-pill");
 
@@ -805,9 +805,12 @@ fn build_page_pill() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button, gtk::Bu
     next.set_tooltip_text(Some("次のページ"));
     next.add_css_class("flat");
 
-    let label = gtk::Label::new(Some("1 / 1"));
-    label.set_width_chars(6);
+    // The page count doubles as the button that opens the page menu.
+    let label = gtk::Button::with_label("1 / 1");
+    label.set_tooltip_text(Some("ページ一覧と用紙"));
+    label.add_css_class("flat");
     label.add_css_class("sumi-pill-label");
+    label.set_size_request(58, -1);
 
     let add = gtk::Button::from_icon_name("list-add-symbolic");
     add.set_tooltip_text(Some("ページを追加"));
@@ -1030,6 +1033,15 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.canvas.add_page();
                     app.canvas.area.grab_focus();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let anchor = self.page_label.clone();
+            self.page_label.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.show_page_menu(&anchor);
                 }
             });
         }
@@ -2028,6 +2040,161 @@ impl App {
         );
     }
 
+    /// The page list and the paper choices for the page on screen, opened from
+    /// the page count in the top-left pill.
+    fn show_page_menu(self: &Rc<Self>, anchor: &gtk::Button) {
+        let Some((current, pattern, size, count)) = self.canvas.page_paper() else {
+            return;
+        };
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.connect_closed(|popover| popover.unparent());
+
+        let body = gtk::Box::new(Orientation::Vertical, 2);
+        body.add_css_class("sumi-menu");
+        body.set_width_request(236);
+
+        let heading = gtk::Label::new(Some(&format!("ページ {} / {}", current + 1, count)));
+        heading.set_xalign(0.0);
+        heading.add_css_class("menu-item-subtitle");
+        heading.set_margin_start(10);
+        heading.set_margin_top(4);
+        heading.set_margin_bottom(4);
+        body.append(&heading);
+
+        // Every page as a number, so a long note can be jumped through without
+        // scrolling to the sheet first.
+        let numbers = gtk::FlowBox::new();
+        numbers.set_selection_mode(gtk::SelectionMode::None);
+        numbers.set_max_children_per_line(8);
+        numbers.set_row_spacing(4);
+        numbers.set_column_spacing(4);
+        numbers.set_margin_start(8);
+        numbers.set_margin_end(8);
+        numbers.set_margin_top(2);
+        numbers.set_margin_bottom(6);
+        for index in 0..count {
+            let number = chip(&format!("{}", index + 1), index == current);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            number.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.goto_page(index);
+                }
+            });
+            numbers.insert(&number, -1);
+        }
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_max_content_height(168);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&numbers));
+        body.append(&scroll);
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        // A row that acts on the page on screen once the menu has closed.
+        macro_rules! row {
+            ($icon:expr, $label:expr, $run:expr) => {{
+                let button = menu_button($icon, $label, "");
+                let weak = Rc::downgrade(self);
+                let pop = popover.downgrade();
+                let run: fn(&App) = $run;
+                button.connect_clicked(move |_| {
+                    if let Some(pop) = pop.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        run(&app);
+                    }
+                });
+                button
+            }};
+        }
+
+        body.append(&row!(
+            "list-add-symbolic",
+            "上に白紙を挿入",
+            |app: &App| {
+                app.canvas.insert_page(true);
+            }
+        ));
+        body.append(&row!(
+            "list-add-symbolic",
+            "下に白紙を挿入",
+            |app: &App| {
+                app.canvas.insert_page(false);
+            }
+        ));
+        body.append(&row!(
+            "edit-copy-symbolic",
+            "このページを複製",
+            |app: &App| {
+                app.canvas.duplicate_page();
+            }
+        ));
+        body.append(&row!("go-up-symbolic", "上へ移動", |app: &App| {
+            app.canvas.move_page(-1);
+        }));
+        body.append(&row!("go-down-symbolic", "下へ移動", |app: &App| {
+            app.canvas.move_page(1);
+        }));
+        if count > 1 {
+            let delete = row!(
+                "edit-delete-symbolic",
+                "このページを削除",
+                |app: &App| {
+                    app.canvas.delete_page();
+                }
+            );
+            delete.add_css_class("destructive-action");
+            body.append(&delete);
+        }
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        let paper = chip_row("用紙");
+        for choice in PaperPattern::ALL {
+            let button = chip(choice.label(), choice == pattern);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.set_page_paper(choice, size);
+                }
+            });
+            paper.append(&button);
+        }
+        body.append(&paper);
+
+        let sheet = chip_row("サイズ");
+        for choice in PaperSize::ALL {
+            let button = chip(choice.label(), choice == size);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.set_page_paper(pattern, choice);
+                }
+            });
+            sheet.append(&button);
+        }
+        body.append(&sheet);
+
+        popover.set_child(Some(&body));
+        popover.popup();
+    }
+
     fn show_empty(self: &Rc<Self>) {
         {
             let mut st = self.state.borrow_mut();
@@ -2174,7 +2341,7 @@ impl App {
         self.page_pill.set_visible(show_pages);
         let pages = info.page_count.max(1);
         self.page_label
-            .set_text(&format!("{} / {}", info.page.min(pages - 1) + 1, pages));
+            .set_label(&format!("{} / {}", info.page.min(pages - 1) + 1, pages));
         self.add_page_btn
             .set_visible(info.kind == Some(NoteKind::Paged));
 
@@ -2720,6 +2887,31 @@ fn safe_file_stem(title: &str) -> String {
         return "sumi".into();
     }
     trimmed.chars().take(80).collect()
+}
+
+/// A small choice button in the page menu, marked when it is the current one.
+fn chip(label: &str, active: bool) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("flat");
+    button.add_css_class("sumi-chip");
+    if active {
+        button.add_css_class("active");
+    }
+    button
+}
+
+/// A titled row of chips, with the buttons appended by the caller.
+fn chip_row(title: &str) -> gtk::Box {
+    let row = gtk::Box::new(Orientation::Horizontal, 4);
+    row.set_margin_start(10);
+    row.set_margin_end(10);
+    row.set_margin_top(2);
+    row.set_margin_bottom(2);
+    let label = gtk::Label::new(Some(title));
+    label.add_css_class("menu-item-subtitle");
+    label.set_margin_end(4);
+    row.append(&label);
+    row
 }
 
 /// A menu row whose subtitle states the current setting.

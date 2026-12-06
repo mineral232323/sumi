@@ -11,8 +11,8 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::{
-    hex_to_cairo, Note, NoteKind, Page, Point, Rect, ShapeKind, Stroke, StrokeTool, A4_RATIO,
-    INFINITE_GRID, PAGE_WIDTH,
+    hex_to_cairo, Note, NoteKind, Page, PaperPattern, PaperSize, Point, Rect, ShapeKind, Stroke,
+    StrokeTool, A4_RATIO, INFINITE_GRID, PAGE_WIDTH,
 };
 use crate::pdf::{self, PdfDoc};
 
@@ -262,6 +262,29 @@ enum Action {
     },
     AddPage {
         index: usize,
+    },
+    /// A page put in at `index`, kept so undo can lift it out again.
+    PageInsert {
+        index: usize,
+        page: Page,
+        size: [f64; 2],
+    },
+    /// A page taken out of `index`, kept so undo can put it back.
+    PageRemove {
+        index: usize,
+        page: Page,
+        size: [f64; 2],
+    },
+    PageMove {
+        from: usize,
+        to: usize,
+    },
+    /// The paper of one page changed; both sides are kept for undo.
+    PagePaper {
+        index: usize,
+        pattern: PaperPattern,
+        size: [f64; 2],
+        previous: (PaperPattern, [f64; 2]),
     },
     AddStrokes {
         page: usize,
@@ -585,7 +608,11 @@ impl State {
             | Action::AddStrokes { page, .. }
             | Action::MoveStrokes { page, .. }
             | Action::RecolorStrokes { page, .. } => self.mark_page_changed(*page),
-            Action::AddPage { .. } => self.mark_all_changed(),
+            Action::AddPage { .. }
+            | Action::PageInsert { .. }
+            | Action::PageRemove { .. }
+            | Action::PageMove { .. }
+            | Action::PagePaper { .. } => self.mark_all_changed(),
         }
     }
 
@@ -1460,6 +1487,227 @@ impl Canvas {
         Some(index)
     }
 
+    /// Jump to a page by index, used by the page list.
+    pub fn goto_page(&self, index: usize) {
+        {
+            let mut s = self.state.borrow_mut();
+            if index >= s.layout.len() {
+                return;
+            }
+            s.go_to_page(index);
+        }
+        self.area.queue_draw();
+        emit_view(&self.state);
+    }
+
+    /// Put a blank page next to the one on screen.
+    pub fn insert_page(&self, before: bool) -> Option<usize> {
+        let index = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return None;
+            }
+            let current = s.current_page();
+            let at = if before { current } else { current + 1 };
+            let Some(note) = &mut s.note else {
+                return None;
+            };
+            let (pattern, size) = note
+                .pages
+                .get(current)
+                .map(|page| (page.pattern, note.page_size(current)))
+                .unwrap_or((PaperPattern::Blank, (PAGE_WIDTH, PAGE_WIDTH * A4_RATIO)));
+            let page = Page {
+                strokes: Vec::new(),
+                pattern,
+            };
+            let size = [size.0, size.1];
+            note.insert_page(at, page.clone(), size);
+            s.layout = note.layout();
+            s.push_undo(Action::PageInsert {
+                index: at,
+                page,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(at);
+            at
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        Some(index)
+    }
+
+    /// Copy the page on screen, with fresh stroke ids so the copy can be
+    /// selected and erased on its own.
+    pub fn duplicate_page(&self) -> Option<usize> {
+        let index = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return None;
+            }
+            let current = s.current_page();
+            let at = current + 1;
+            let Some(note) = &mut s.note else {
+                return None;
+            };
+            let source = note.pages.get(current)?;
+            let mut copy = source.clone();
+            for stroke in &mut copy.strokes {
+                stroke.id = next_stroke_id();
+            }
+            let size = note.page_size(current);
+            let size = [size.0, size.1];
+            let source_top = note.page_tops().get(current).copied().unwrap_or(0.0);
+            note.insert_page(at, copy.clone(), size);
+            // The copy sits on its own sheet, so its ink moves with it.
+            let copy_top = note.page_tops().get(at).copied().unwrap_or(source_top);
+            note.shift_page_ink(at, copy_top - source_top);
+            let copy = note.pages[at].clone();
+            s.layout = note.layout();
+            s.push_undo(Action::PageInsert {
+                index: at,
+                page: copy,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(at);
+            at
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        Some(index)
+    }
+
+    /// Remove the page on screen. The last page of a note cannot be removed.
+    pub fn delete_page(&self) -> bool {
+        {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page();
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            let Some((page, size)) = note.remove_page(current) else {
+                return false;
+            };
+            s.layout = note.layout();
+            s.push_undo(Action::PageRemove {
+                index: current,
+                page,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            let next = current.min(s.layout.len().saturating_sub(1));
+            s.go_to_page(next);
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        true
+    }
+
+    /// Shift the page on screen up or down in the note.
+    pub fn move_page(&self, delta: isize) -> bool {
+        let moved = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page() as isize;
+            let to = current + delta;
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            if to < 0 || to as usize >= note.pages.len() {
+                return false;
+            }
+            let (from, to) = (current as usize, to as usize);
+            if !note.move_page(from, to) {
+                return false;
+            }
+            s.layout = note.layout();
+            s.push_undo(Action::PageMove { from, to });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(to);
+            true
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        moved
+    }
+
+    /// Change the paper of the page on screen, keeping the old one for undo.
+    pub fn set_page_paper(&self, pattern: PaperPattern, size: PaperSize) -> bool {
+        let changed = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page();
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            let Some(pattern_before) = note.pages.get(current).map(|page| page.pattern) else {
+                return false;
+            };
+            let (w, h) = note.page_size(current);
+            let previous = (pattern_before, [w, h]);
+            let world = size.world();
+            if pattern_before == pattern && (h - world[1]).abs() < 0.5 {
+                return false;
+            }
+            note.pages[current].pattern = pattern;
+            note.set_page_size(current, world);
+            s.layout = note.layout();
+            s.push_undo(Action::PagePaper {
+                index: current,
+                pattern,
+                size: world,
+                previous,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            true
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        changed
+    }
+
+    /// The paper of the page on screen, for showing the current choice.
+    pub fn page_paper(&self) -> Option<(usize, PaperPattern, PaperSize, usize)> {
+        let s = self.state.borrow();
+        let note = s.note.as_ref()?;
+        if note.kind != NoteKind::Paged {
+            return None;
+        }
+        let index = s.current_page();
+        let page = note.pages.get(index)?;
+        let size = note.page_size(index);
+        Some((
+            index,
+            page.pattern,
+            PaperSize::nearest([size.0, size.1]),
+            note.pages.len(),
+        ))
+    }
+
     pub fn undo(&self) -> bool {
         let changed = {
             let mut s = self.state.borrow_mut();
@@ -1961,7 +2209,13 @@ impl State {
                     }
                 }
             }
-            Action::AddPage { .. } => {
+            Action::AddPage { .. }
+            | Action::PageInsert { .. }
+            | Action::PageRemove { .. }
+            | Action::PageMove { .. }
+            | Action::PagePaper { .. } => {
+                // Whole-sheet changes move the layout, so the frame is rebuilt
+                // instead of patching a region.
                 self.invalidate_ink();
                 return;
             }
@@ -2032,6 +2286,51 @@ impl State {
                     note.pages.pop();
                     note.page_sizes.pop();
                 }
+                true
+            }
+            Action::PageInsert { index, page, size } => {
+                if forward {
+                    note.insert_page(*index, page.clone(), *size);
+                } else if note.pages.get(*index).map(|p| p.strokes.is_empty()) == Some(true) {
+                    note.pages.remove(*index);
+                    if *index < note.page_sizes.len() {
+                        note.page_sizes.remove(*index);
+                    }
+                } else {
+                    return false;
+                }
+                true
+            }
+            Action::PageRemove { index, page, size } => {
+                if forward {
+                    if note.remove_page(*index).is_none() {
+                        return false;
+                    }
+                } else {
+                    note.insert_page(*index, page.clone(), *size);
+                }
+                true
+            }
+            Action::PageMove { from, to } => {
+                let (from, to) = if forward { (*from, *to) } else { (*to, *from) };
+                note.move_page(from, to)
+            }
+            Action::PagePaper {
+                index,
+                pattern,
+                size,
+                previous,
+            } => {
+                let (pattern, size) = if forward {
+                    (*pattern, *size)
+                } else {
+                    *previous
+                };
+                let Some(page) = note.pages.get_mut(*index) else {
+                    return false;
+                };
+                page.pattern = pattern;
+                note.set_page_size(*index, size);
                 true
             }
             Action::AddStrokes { page, items } => {
@@ -3142,6 +3441,62 @@ fn watch_rendered_pages(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
     });
 }
 
+/// Space between the printed lines of a ruled, grid or dotted sheet.
+const PAPER_LINE_SPACING: f64 = 44.0;
+
+/// Draw a page's printed paper: the ruled lines, squares or dots that sit
+/// under the ink. `rect` is the sheet in world coordinates.
+pub fn draw_paper_pattern(ctx: &Context, rect: Rect, pattern: PaperPattern) {
+    // A soft grey that reads as printed paper on white without competing with
+    // the ink, and stays visible when the sheet is exported on white.
+    ctx.set_source_rgba(0.62, 0.66, 0.74, 0.55);
+    ctx.set_line_width(1.4);
+    let spacing = PAPER_LINE_SPACING;
+    // Start a little below the top edge so the first line is not on the border.
+    let first = spacing * 0.9;
+    match pattern {
+        PaperPattern::Blank => {}
+        PaperPattern::Ruled => {
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                ctx.move_to(rect.x + 2.0, y);
+                ctx.line_to(rect.x + rect.w - 2.0, y);
+                y += spacing;
+            }
+        }
+        PaperPattern::Grid => {
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                ctx.move_to(rect.x + 2.0, y);
+                ctx.line_to(rect.x + rect.w - 2.0, y);
+                y += spacing;
+            }
+            let mut x = rect.x + spacing;
+            while x < rect.x + rect.w - 2.0 {
+                ctx.move_to(x, rect.y + 2.0);
+                ctx.line_to(x, rect.y + rect.h - 2.0);
+                x += spacing;
+            }
+        }
+        PaperPattern::Dots => {
+            let radius = 1.7;
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                let mut x = rect.x + spacing;
+                while x < rect.x + rect.w - 2.0 {
+                    ctx.move_to(x + radius, y);
+                    ctx.arc(x, y, radius, 0.0, TAU);
+                    x += spacing;
+                }
+                y += spacing;
+            }
+            let _ = ctx.fill();
+            return;
+        }
+    }
+    let _ = ctx.stroke();
+}
+
 /// Whether the app is in dark mode. Rendering is also exercised by tests,
 /// where GTK is not initialised.
 fn style_is_dark() -> bool {
@@ -3482,7 +3837,21 @@ impl State {
         rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
         let _ = ctx.fill();
 
-        if self.note.as_ref().map(|n| n.kind) == Some(NoteKind::Pdf) {
+        let kind = self.note.as_ref().map(|n| n.kind);
+        if kind == Some(NoteKind::Paged) {
+            if let Some(page) = self.note.as_ref().and_then(|n| n.pages.get(index)) {
+                if page.pattern != PaperPattern::Blank {
+                    ctx.save();
+                    rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
+                    ctx.clip();
+                    ctx.new_path();
+                    draw_paper_pattern(ctx, rect, page.pattern);
+                    ctx.restore();
+                }
+            }
+        }
+
+        if kind == Some(NoteKind::Pdf) {
             if let Some(page) = self.pdf_pages.get(&index) {
                 let sw = page.surface.width() as f64;
                 let sh = page.surface.height() as f64;
@@ -4521,6 +4890,158 @@ mod tests {
         state.note = Some(note);
         state.tool = Tool::Select;
         state
+    }
+
+    fn paged_state(pages: usize) -> State {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "test");
+        while note.pages.len() < pages {
+            note.add_page();
+        }
+        state.layout = note.layout();
+        state.note = Some(note);
+        state
+    }
+
+    fn ink_at(x: f64, y: f64) -> Stroke {
+        Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 4.0,
+            points: vec![Point { x, y, p: 0.5 }],
+            shape: None,
+        }
+    }
+
+    #[test]
+    fn ink_stays_on_its_sheet_when_pages_move_around_it() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.add_page();
+        note.add_page();
+        // A dot 10 units below the top of the third sheet.
+        let top = note.page_tops()[2];
+        note.pages[2].strokes.push(ink_at(40.0, top + 10.0));
+
+        // A page inserted above pushes the sheet down, and its ink with it.
+        note.insert_page(0, Page::default(), PaperSize::A4Portrait.world());
+        let top = note.page_tops()[3];
+        assert_eq!(note.pages[3].strokes[0].points[0].y, top + 10.0);
+
+        // Removing a page above pulls it back up.
+        note.remove_page(0).unwrap();
+        let top = note.page_tops()[2];
+        assert_eq!(note.pages[2].strokes[0].points[0].y, top + 10.0);
+
+        // Growing a page above pushes everything below it down.
+        note.set_page_size(0, PaperSize::Wide16x9.world());
+        let top = note.page_tops()[2];
+        assert_eq!(note.pages[2].strokes[0].points[0].y, top + 10.0);
+
+        // Reordering carries the ink with its own sheet.
+        note.move_page(2, 0);
+        assert_eq!(
+            note.pages[0].strokes[0].points[0].y,
+            note.page_tops()[0] + 10.0
+        );
+    }
+
+    #[test]
+    fn new_pages_continue_the_paper_of_the_page_before_them() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.pages[0].pattern = PaperPattern::Grid;
+        note.page_sizes[0] = PaperSize::Wide16x9.world();
+        note.add_page();
+        assert_eq!(note.pages[1].pattern, PaperPattern::Grid);
+        assert_eq!(note.page_sizes[1], PaperSize::Wide16x9.world());
+    }
+
+    #[test]
+    fn page_removal_and_moving_carry_their_paper_along() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.add_page();
+        note.pages[0].pattern = PaperPattern::Ruled;
+        note.page_sizes[0] = PaperSize::A4Landscape.world();
+        note.pages[1].pattern = PaperPattern::Dots;
+
+        assert!(note.move_page(0, 1));
+        assert_eq!(note.pages[0].pattern, PaperPattern::Dots);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Ruled);
+        assert_eq!(note.page_sizes[1], PaperSize::A4Landscape.world());
+
+        let (removed, size) = note.remove_page(1).unwrap();
+        assert_eq!(removed.pattern, PaperPattern::Ruled);
+        assert_eq!(size, PaperSize::A4Landscape.world());
+        assert_eq!(note.pages.len(), 1);
+
+        // The last sheet of a note stays, so a note cannot lose all its pages.
+        assert!(note.remove_page(0).is_none());
+    }
+
+    #[test]
+    fn undo_restores_removed_pages_and_their_paper() {
+        let mut state = paged_state(3);
+        state.note.as_mut().unwrap().pages[1].pattern = PaperPattern::Dots;
+        state.note.as_mut().unwrap().page_sizes[1] = PaperSize::B5Portrait.world();
+        let page = state.note.as_ref().unwrap().pages[1].clone();
+        let action = Action::PageRemove {
+            index: 1,
+            page,
+            size: PaperSize::B5Portrait.world(),
+        };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(state.note.as_ref().unwrap().pages.len(), 2);
+
+        assert!(state.apply_action(&action, false));
+        let note = state.note.as_ref().unwrap();
+        assert_eq!(note.pages.len(), 3);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Dots);
+        assert_eq!(note.page_sizes[1], PaperSize::B5Portrait.world());
+    }
+
+    #[test]
+    fn undo_lifts_an_inserted_page_out_again() {
+        let mut state = paged_state(2);
+        let page = Page {
+            strokes: Vec::new(),
+            pattern: PaperPattern::Ruled,
+        };
+        let action = Action::PageInsert {
+            index: 1,
+            page: page.clone(),
+            size: PaperSize::A4Landscape.world(),
+        };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[1].pattern,
+            PaperPattern::Ruled
+        );
+
+        assert!(state.apply_action(&action, false));
+        let note = state.note.as_ref().unwrap();
+        assert_eq!(note.pages.len(), 2);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Blank);
+    }
+
+    #[test]
+    fn page_moves_undo_in_both_directions() {
+        let mut state = paged_state(3);
+        state.note.as_mut().unwrap().pages[0].pattern = PaperPattern::Grid;
+        let action = Action::PageMove { from: 0, to: 2 };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[2].pattern,
+            PaperPattern::Grid
+        );
+
+        assert!(state.apply_action(&action, false));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[0].pattern,
+            PaperPattern::Grid
+        );
     }
 
     fn render_state(

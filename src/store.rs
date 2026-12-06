@@ -398,6 +398,7 @@ mod tests {
         assert_eq!(loaded.title, note.title);
 
         let mut changed = note.clone();
+        changed.pages[1].pattern = crate::model::PaperPattern::Grid;
         changed.pages[1].strokes.push(Stroke {
             id: 2,
             tool: StrokeTool::Pen,

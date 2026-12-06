@@ -164,6 +164,21 @@ button.swatch.selected {
   opacity: 0.72;
 }
 
+/* Small choice buttons in the page menu (page numbers, paper, size). */
+.sumi-chip {
+  font-size: 12px;
+  min-height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 8px;
+}
+
+.sumi-chip.active {
+  background-color: alpha(@accent_bg_color, 0.24);
+  color: @accent_color;
+  font-weight: 600;
+}
+
 .sumi-zoom-label {
   font-size: 12px;
   font-weight: 600;

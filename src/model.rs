@@ -296,10 +296,91 @@ pub struct Stroke {
     pub shape: Option<ShapeKind>,
 }
 
+/// The printed paper a page imitates.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperPattern {
+    #[default]
+    Blank,
+    Ruled,
+    Grid,
+    Dots,
+}
+
+impl PaperPattern {
+    pub const ALL: [Self; 4] = [Self::Blank, Self::Ruled, Self::Grid, Self::Dots];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blank => "白紙",
+            Self::Ruled => "罫線",
+            Self::Grid => "方眼",
+            Self::Dots => "ドット",
+        }
+    }
+}
+
+/// The shape of a page. Sizes are proportion only: every page is
+/// `PAGE_WIDTH` world units wide, so the paper scales with the zoom.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperSize {
+    #[default]
+    A4Portrait,
+    A4Landscape,
+    B5Portrait,
+    Wide16x9,
+}
+
+impl PaperSize {
+    pub const ALL: [Self; 4] = [
+        Self::A4Portrait,
+        Self::A4Landscape,
+        Self::B5Portrait,
+        Self::Wide16x9,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A4Portrait => "A4 縦",
+            Self::A4Landscape => "A4 横",
+            Self::B5Portrait => "B5 縦",
+            Self::Wide16x9 => "16:9",
+        }
+    }
+
+    /// World-space size of the sheet.
+    pub fn world(self) -> [f64; 2] {
+        let height = match self {
+            Self::A4Portrait => PAGE_WIDTH * A4_RATIO,
+            Self::A4Landscape => PAGE_WIDTH * 210.0 / 297.0,
+            Self::B5Portrait => PAGE_WIDTH * 250.0 / 176.0,
+            Self::Wide16x9 => PAGE_WIDTH * 9.0 / 16.0,
+        };
+        [PAGE_WIDTH, height]
+    }
+
+    /// The size matching a world-space page size, for showing which one a page
+    /// is on. Falls back to A4 portrait for sizes nothing matches.
+    pub fn nearest(size: [f64; 2]) -> Self {
+        Self::ALL
+            .into_iter()
+            .min_by(|a, b| {
+                let da = (a.world()[1] - size[1]).abs();
+                let db = (b.world()[1] - size[1]).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(Self::A4Portrait)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Page {
     #[serde(default)]
     pub strokes: Vec<Stroke>,
+    /// Paper the page is drawn on; older notes come back as blank.
+    #[serde(default)]
+    pub pattern: PaperPattern,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -410,9 +491,124 @@ impl Note {
         if self.kind != NoteKind::Paged {
             return;
         }
-        self.page_sizes.push([PAGE_WIDTH, PAGE_WIDTH * A4_RATIO]);
-        self.pages.push(Page::default());
+        // A new sheet continues the paper the writer is already using.
+        let (pattern, size) = self
+            .pages
+            .last()
+            .map(|page| (page.pattern, self.page_size(self.pages.len() - 1)))
+            .unwrap_or((PaperPattern::Blank, (PAGE_WIDTH, PAGE_WIDTH * A4_RATIO)));
+        self.pages.push(Page {
+            strokes: Vec::new(),
+            pattern,
+        });
+        self.page_sizes.push([size.0, size.1]);
         self.updated_at = now_secs();
+    }
+
+    /// World-space top edge of every page, in layout order.
+    pub fn page_tops(&self) -> Vec<f64> {
+        self.layout().iter().map(|rect| rect.y).collect()
+    }
+
+    /// Put `page` in at `index`, moving the ink of the pages below it down so
+    /// every stroke stays on the sheet it was written on.
+    pub fn insert_page(&mut self, index: usize, page: Page, size: [f64; 2]) {
+        let at = index.min(self.pages.len());
+        let before = self.page_tops();
+        self.pages.insert(at, page);
+        self.page_sizes.insert(at, size);
+        let after = self.page_tops();
+        for old in at..before.len() {
+            if let (Some(&was), Some(&now)) = (before.get(old), after.get(old + 1)) {
+                self.shift_page_ink(old + 1, now - was);
+            }
+        }
+        self.updated_at = now_secs();
+    }
+
+    /// Take the page at `index` out, returning it so undo can put it back.
+    pub fn remove_page(&mut self, index: usize) -> Option<(Page, [f64; 2])> {
+        if index >= self.pages.len() || self.pages.len() <= 1 {
+            return None;
+        }
+        let before = self.page_tops();
+        let page = self.pages.remove(index);
+        let size = if index < self.page_sizes.len() {
+            self.page_sizes.remove(index)
+        } else {
+            [PAGE_WIDTH, PAGE_WIDTH * A4_RATIO]
+        };
+        let after = self.page_tops();
+        for now_index in index..after.len() {
+            if let (Some(&now), Some(&was)) = (after.get(now_index), before.get(now_index + 1)) {
+                self.shift_page_ink(now_index, now - was);
+            }
+        }
+        self.updated_at = now_secs();
+        Some((page, size))
+    }
+
+    /// Move the page at `from` so it sits at `to`, dragging its ink along.
+    pub fn move_page(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.pages.len() || to >= self.pages.len() || from == to {
+            return false;
+        }
+        let before = self.page_tops();
+        let page = self.pages.remove(from);
+        self.pages.insert(to, page);
+        if from < self.page_sizes.len() && to < self.page_sizes.len() {
+            let size = self.page_sizes.remove(from);
+            self.page_sizes.insert(to, size);
+        }
+        let after = self.page_tops();
+        for index in 0..after.len() {
+            // Which page sat at this index before the move.
+            let old = if index == to {
+                from
+            } else if from < to && index >= from && index < to {
+                index + 1
+            } else if from > to && index > to && index <= from {
+                index - 1
+            } else {
+                index
+            };
+            if let (Some(&now), Some(&was)) = (after.get(index), before.get(old)) {
+                self.shift_page_ink(index, now - was);
+            }
+        }
+        self.updated_at = now_secs();
+        true
+    }
+
+    /// Change one page's size, moving the ink of the pages below it so they
+    /// stay on their own sheets.
+    pub fn set_page_size(&mut self, index: usize, size: [f64; 2]) {
+        if index >= self.page_sizes.len() {
+            return;
+        }
+        let before = self.page_tops();
+        self.page_sizes[index] = size;
+        let after = self.page_tops();
+        for later in index + 1..after.len() {
+            if let (Some(&now), Some(&was)) = (after.get(later), before.get(later)) {
+                self.shift_page_ink(later, now - was);
+            }
+        }
+        self.updated_at = now_secs();
+    }
+
+    /// Offset every point on one page, so its ink follows its sheet.
+    pub fn shift_page_ink(&mut self, index: usize, dy: f64) {
+        if dy.abs() < 1e-9 {
+            return;
+        }
+        if let Some(page) = self.pages.get_mut(index) {
+            for stroke in &mut page.strokes {
+                for point in &mut stroke.points {
+                    point.y += dy;
+                }
+            }
+        }
     }
 
     /// Page index containing a world point. Infinite notes always map to page 0.
