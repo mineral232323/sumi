@@ -315,7 +315,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::{
-        Point, ShapeKind, Stroke, StrokeTool, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+        PenPreset, Point, ShapeKind, Stroke, StrokeTool, Tool, HIGHLIGHTER_SIZE_RANGE,
+        PEN_SIZE_RANGE,
     };
 
     fn temp_store() -> (Store, PathBuf) {
@@ -387,6 +388,24 @@ mod tests {
             pen_size: 7.5,
             highlighter_size: 30.0,
             eraser_size: 40.0,
+            tool: Tool::Highlighter,
+            pen_color: "#2e9e6b".to_string(),
+            highlight_color: "#9bd7ff".to_string(),
+            shape_kind: ShapeKind::Ellipse,
+            presets: vec![
+                PenPreset {
+                    color: "#1f2933".to_string(),
+                    width: 2.5,
+                },
+                PenPreset {
+                    color: "#e5484d".to_string(),
+                    width: 6.0,
+                },
+                PenPreset {
+                    color: "#2f6fed".to_string(),
+                    width: 4.5,
+                },
+            ],
         };
         store.save_tool_settings(&settings).unwrap();
         assert_eq!(store.load_tool_settings(), settings);
@@ -408,6 +427,26 @@ mod tests {
         assert_eq!(loaded.pen_size, PEN_SIZE_RANGE.1);
         assert_eq!(loaded.highlighter_size, HIGHLIGHTER_SIZE_RANGE.0);
         assert_eq!(loaded.eraser_size, 26.0);
+        // Tool, colours and presets survive a round trip and are repaired when
+        // they make no sense.
+        assert_eq!(loaded.tool, Tool::Pen);
+        assert_eq!(loaded.pen_color, ToolSettings::default().pen_color);
+        assert_eq!(loaded.presets.len(), crate::model::PRESET_SLOTS);
+
+        store
+            .conn
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'tool'",
+                params![
+                    "{\"pen_color\":\"not a colour\",\"highlight_color\":\"#12345\",\"presets\":[{\"color\":\"#abc\",\"width\":-5.0}],\"tool\":\"shape\"}"
+                ],
+            )
+            .unwrap();
+        let loaded = store.load_tool_settings();
+        assert_eq!(loaded.tool, Tool::Shape);
+        assert_eq!(loaded.pen_color, ToolSettings::default().pen_color);
+        assert_eq!(loaded.presets[0].width, PEN_SIZE_RANGE.0);
+        assert_eq!(loaded.presets.len(), crate::model::PRESET_SLOTS);
         drop(store);
         let _ = fs::remove_dir_all(dir);
     }

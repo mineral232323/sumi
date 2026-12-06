@@ -127,15 +127,7 @@ fn next_stroke_id() -> u64 {
     NEXT_STROKE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool {
-    Pen,
-    Highlighter,
-    Eraser,
-    Shape,
-    Select,
-    Hand,
-}
+pub use crate::model::Tool;
 
 #[derive(Clone, Debug)]
 pub struct ViewInfo {

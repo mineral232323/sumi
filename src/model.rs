@@ -54,14 +54,72 @@ impl NoteKind {
     }
 }
 
+/// The tools the toolbar offers.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Tool {
+    Pen,
+    Highlighter,
+    Eraser,
+    Shape,
+    Select,
+    Hand,
+}
+
+/// How many quick pen presets the toolbar shows.
+pub const PRESET_SLOTS: usize = 3;
+
+/// One quick pen preset: a colour and the width to write with.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct PenPreset {
+    pub color: String,
+    pub width: f64,
+}
+
+impl Default for PenPreset {
+    fn default() -> Self {
+        Self {
+            color: "#23262b".to_string(),
+            width: 3.2,
+        }
+    }
+}
+
+impl PenPreset {
+    fn sanitized(self) -> Self {
+        Self {
+            color: if is_hex_color(&self.color) {
+                self.color
+            } else {
+                PenPreset::default().color
+            },
+            width: clamp_size(self.width, PEN_SIZE_RANGE, PenPreset::default().width),
+        }
+    }
+}
+
+/// `#rrggbb`, the only colour format the palettes and the store accept.
+pub fn is_hex_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// User-wide tool settings. They apply to every note and every page, and are
-/// stored outside the notes so a fresh note starts with the last used widths.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+/// stored outside the notes so a fresh note starts with the last tool, colour
+/// and widths.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ToolSettings {
     pub pen_size: f64,
     pub highlighter_size: f64,
     pub eraser_size: f64,
+    /// Tool the user picked last, restored on the next launch.
+    pub tool: Tool,
+    pub pen_color: String,
+    pub highlight_color: String,
+    pub shape_kind: ShapeKind,
+    /// Quick pen presets the user can recall in one tap.
+    pub presets: Vec<PenPreset>,
 }
 
 impl Default for ToolSettings {
@@ -70,6 +128,24 @@ impl Default for ToolSettings {
             pen_size: 3.2,
             highlighter_size: 20.0,
             eraser_size: 26.0,
+            tool: Tool::Pen,
+            pen_color: "#23262b".to_string(),
+            highlight_color: "#ffe066".to_string(),
+            shape_kind: ShapeKind::Line,
+            presets: vec![
+                PenPreset {
+                    color: "#23262b".to_string(),
+                    width: 3.2,
+                },
+                PenPreset {
+                    color: "#e5484d".to_string(),
+                    width: 4.5,
+                },
+                PenPreset {
+                    color: "#2f6fed".to_string(),
+                    width: 4.5,
+                },
+            ],
         }
     }
 }
@@ -77,7 +153,30 @@ impl Default for ToolSettings {
 impl ToolSettings {
     /// Clamp stored values into the ranges the toolbar offers.
     pub fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        let mut presets: Vec<PenPreset> = self
+            .presets
+            .into_iter()
+            .take(PRESET_SLOTS)
+            .map(PenPreset::sanitized)
+            .collect();
+        while presets.len() < PRESET_SLOTS {
+            presets.push(defaults.presets[presets.len()].clone());
+        }
         Self {
+            pen_color: if is_hex_color(&self.pen_color) {
+                self.pen_color
+            } else {
+                defaults.pen_color.clone()
+            },
+            highlight_color: if is_hex_color(&self.highlight_color) {
+                self.highlight_color
+            } else {
+                defaults.highlight_color.clone()
+            },
+            tool: self.tool,
+            shape_kind: self.shape_kind,
+            presets,
             pen_size: clamp_size(self.pen_size, PEN_SIZE_RANGE, Self::default().pen_size),
             highlighter_size: clamp_size(
                 self.highlighter_size,

@@ -14,8 +14,8 @@ use libadwaita::prelude::*;
 
 use crate::canvas::{Canvas, Tool, ViewInfo};
 use crate::model::{
-    now_secs, Note, NoteKind, NoteMeta, ShapeKind, ToolSettings, ERASER_SIZE_RANGE,
-    HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PenPreset, ShapeKind, ToolSettings,
+    ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::store::Store;
@@ -45,6 +45,14 @@ const HIGHLIGHT_COLORS: [(&str, &str); 5] = [
     ("orange", "#ffd3a5"),
 ];
 
+/// One quick pen preset: a swatch that applies a colour and width, or stores
+/// the current ones when right-clicked.
+struct PresetButton {
+    button: gtk::Button,
+    provider: gtk::CssProvider,
+    class: String,
+}
+
 struct Toolbar {
     root: gtk::Box,
     pen: gtk::ToggleButton,
@@ -61,6 +69,9 @@ struct Toolbar {
     size: gtk::Scale,
     size_value: gtk::Label,
     swatches: Vec<(gtk::Button, String, bool)>,
+    presets: Vec<PresetButton>,
+    custom_color: gtk::Button,
+    custom_provider: gtk::CssProvider,
 }
 
 impl Toolbar {
@@ -243,6 +254,7 @@ struct AppState {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
+    presets: Vec<PenPreset>,
     /// Ids of notes with unsaved changes.
     pending: HashSet<String>,
     rebuilding: bool,
@@ -258,14 +270,19 @@ impl AppState {
             rows: HashMap::new(),
             active_id: None,
             active_kind: None,
-            active_tool: Tool::Pen,
-            last_non_eraser: Tool::Pen,
-            pen_color: PEN_COLORS[0].1.to_string(),
-            highlight_color: HIGHLIGHT_COLORS[0].1.to_string(),
+            active_tool: settings.tool,
+            last_non_eraser: if settings.tool == Tool::Eraser {
+                Tool::Pen
+            } else {
+                settings.tool
+            },
+            pen_color: settings.pen_color.clone(),
+            highlight_color: settings.highlight_color.clone(),
             pen_size: settings.pen_size,
             highlighter_size: settings.highlighter_size,
             eraser_size: settings.eraser_size,
-            shape_kind: ShapeKind::Line,
+            shape_kind: settings.shape_kind,
+            presets: settings.presets.clone(),
             pending: HashSet::new(),
             rebuilding: false,
             adjusting: false,
@@ -278,6 +295,11 @@ impl AppState {
             pen_size: self.pen_size,
             highlighter_size: self.highlighter_size,
             eraser_size: self.eraser_size,
+            tool: self.active_tool,
+            pen_color: self.pen_color.clone(),
+            highlight_color: self.highlight_color.clone(),
+            shape_kind: self.shape_kind,
+            presets: self.presets.clone(),
         }
     }
 }
@@ -543,6 +565,7 @@ pub fn build(application: &adw::Application) {
 
     app.wire();
     app.restore_tool_settings();
+    app.refresh_presets();
     app.window.present();
     APP_HOLDER.with(|slot| {
         *slot.borrow_mut() = Some(app);
@@ -632,9 +655,54 @@ fn build_toolbar() -> Toolbar {
     }
     highlight_palette.set_visible(false);
 
+    // Quick presets: a tap applies the colour and width, a right click stores
+    // the ones in use now.
+    let mut presets = Vec::new();
+    for index in 0..crate::model::PRESET_SLOTS {
+        let button = gtk::Button::new();
+        button.add_css_class("preset");
+        button.set_size_request(21, 21);
+        button.set_valign(gtk::Align::Center);
+        button.set_focus_on_click(false);
+        let class = format!("sumi-preset-{index}");
+        button.add_css_class(&class);
+        let provider = gtk::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        root.append(&button);
+        presets.push(PresetButton {
+            button,
+            provider,
+            class,
+        });
+    }
+    root.append(&separator());
+
     let palette = gtk::Box::new(Orientation::Horizontal, 0);
     palette.append(&pen_palette);
     palette.append(&highlight_palette);
+    let custom_color = gtk::Button::new();
+    custom_color.add_css_class("swatch");
+    custom_color.set_child(Some(&gtk::Image::from_icon_name("color-select-symbolic")));
+    custom_color.set_tooltip_text(Some("色を選択"));
+    custom_color.set_focus_on_click(false);
+    custom_color.set_size_request(21, 21);
+    custom_color.set_valign(gtk::Align::Center);
+    custom_color.add_css_class("sumi-custom-color");
+    let custom_provider = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &custom_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    palette.append(&custom_color);
     root.append(&palette);
     root.append(&separator());
 
@@ -665,6 +733,9 @@ fn build_toolbar() -> Toolbar {
         size,
         size_value,
         swatches,
+        presets,
+        custom_color,
+        custom_provider,
     }
 }
 
@@ -825,7 +896,37 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.state.borrow_mut().shape_kind = kind;
                     app.canvas.set_shape_kind(kind);
+                    app.persist_tool_settings();
                     app.canvas.area.grab_focus();
+                }
+            });
+        }
+
+        // Presets: a tap applies, a right click stores the current pen.
+        for (index, preset) in self.toolbar.presets.iter().enumerate() {
+            let weak = Rc::downgrade(self);
+            preset.button.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.apply_preset(index);
+                }
+            });
+            let weak = Rc::downgrade(self);
+            let button = preset.button.clone();
+            let right_click = gtk::GestureClick::new();
+            right_click.set_button(gdk::BUTTON_SECONDARY);
+            right_click.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(app) = weak.upgrade() {
+                    app.store_preset(index);
+                }
+            });
+            button.add_controller(right_click);
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.custom_color.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.choose_custom_color();
                 }
             });
         }
@@ -1073,7 +1174,9 @@ impl App {
 
         self.wire_shortcuts();
         self.wire_tool_wheel();
-        self.apply_tool(Tool::Pen);
+        // Start with the tool the settings remembered, not always the pen.
+        let tool = self.state.borrow().active_tool;
+        self.activate_tool(tool);
         self.reload();
     }
 
@@ -2060,15 +2163,161 @@ impl App {
     }
 
     /// Apply the persisted global tool widths to the canvas at startup.
-    fn restore_tool_settings(&self) {
+    fn restore_tool_settings(self: &Rc<Self>) {
         let settings = self.state.borrow().tool_settings();
         self.canvas.set_pen_size(settings.pen_size);
         self.canvas.set_highlighter_size(settings.highlighter_size);
         self.canvas.set_eraser_size(settings.eraser_size);
+        self.activate_tool(settings.tool);
+        self.canvas.set_shape_kind(settings.shape_kind);
         self.update_tool_ui();
     }
 
     /// Write the current tool widths so the next note, page and launch reuse them.
+    /// Paint the preset swatches with the colours they hold, and ring the one
+    /// that matches the pen in use.
+    fn refresh_presets(&self) {
+        let (presets, pen_color) = {
+            let st = self.state.borrow();
+            (st.presets.clone(), st.pen_color.clone())
+        };
+        for (index, preset) in self.toolbar.presets.iter().enumerate() {
+            let Some(slot) = presets.get(index) else {
+                continue;
+            };
+            preset.provider.load_from_data(&format!(
+                "button.{} {{ background-color: {}; }}",
+                preset.class, slot.color
+            ));
+            preset.button.set_tooltip_text(Some(&format!(
+                "プリセット {} · {} / {:.1}（右クリックで現在の色と太さを保存）",
+                index + 1,
+                slot.color,
+                slot.width
+            )));
+            if slot.color == pen_color {
+                preset.button.add_css_class("selected");
+            } else {
+                preset.button.remove_css_class("selected");
+            }
+        }
+        // The custom swatch shows the colour in use when it is not from the
+        // fixed palettes.
+        let (highlight_color, highlighter) = {
+            let st = self.state.borrow();
+            (
+                st.highlight_color.clone(),
+                st.active_tool == Tool::Highlighter,
+            )
+        };
+        let current = if highlighter {
+            &highlight_color
+        } else {
+            &pen_color
+        };
+        let from_palette = if highlighter {
+            HIGHLIGHT_COLORS.iter().any(|(_, color)| color == current)
+        } else {
+            PEN_COLORS.iter().any(|(_, color)| color == current)
+        };
+        if from_palette || !is_hex_color(current) {
+            self.toolbar
+                .custom_provider
+                .load_from_data("button.sumi-custom-color { background-color: transparent; }");
+        } else {
+            self.toolbar.custom_provider.load_from_data(&format!(
+                "button.sumi-custom-color {{ background-color: {current}; }}"
+            ));
+        }
+    }
+
+    /// Use a preset: its colour and width become the pen, and the pen becomes
+    /// the active tool.
+    fn apply_preset(self: &Rc<Self>, index: usize) {
+        let Some(preset) = self.state.borrow().presets.get(index).cloned() else {
+            return;
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.pen_color = preset.color.clone();
+            st.pen_size = preset.width;
+        }
+        self.canvas.set_pen_size(preset.width);
+        self.canvas.set_color(&preset.color);
+        self.apply_tool(Tool::Pen);
+        self.update_tool_ui();
+        self.refresh_presets();
+        self.persist_tool_settings();
+        self.canvas.area.grab_focus();
+    }
+
+    /// Store the pen in use into a preset slot.
+    fn store_preset(self: &Rc<Self>, index: usize) {
+        let (color, width) = {
+            let st = self.state.borrow();
+            (st.pen_color.clone(), st.pen_size)
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(slot) = st.presets.get_mut(index) else {
+                return;
+            };
+            slot.color = color.clone();
+            slot.width = width;
+        }
+        self.refresh_presets();
+        self.persist_tool_settings();
+        self.toast(&format!(
+            "プリセット {} に {color} / {width:.1} を保存しました",
+            index + 1
+        ));
+    }
+
+    /// Pick a colour the fixed palettes do not offer.
+    fn choose_custom_color(self: &Rc<Self>) {
+        let (highlighter, current) = {
+            let st = self.state.borrow();
+            let highlighter = st.active_tool == Tool::Highlighter;
+            let current = if highlighter {
+                st.highlight_color.clone()
+            } else {
+                st.pen_color.clone()
+            };
+            (highlighter, current)
+        };
+        let initial =
+            gdk::RGBA::parse(&current).unwrap_or_else(|_| gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+        let dialog = gtk::ColorDialog::builder()
+            .title("色を選択")
+            .modal(true)
+            .with_alpha(false)
+            .build();
+        let weak = Rc::downgrade(self);
+        let window = self.window.clone();
+        dialog.choose_rgba(
+            Some(&window),
+            Some(&initial),
+            None::<&gio::Cancellable>,
+            move |result| {
+                let Ok(rgba) = result else {
+                    return;
+                };
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let hex = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    to_byte(rgba.red()),
+                    to_byte(rgba.green()),
+                    to_byte(rgba.blue())
+                );
+                app.choose_color(&hex, highlighter);
+                app.canvas.area.grab_focus();
+            },
+        );
+    }
+
     fn persist_tool_settings(&self) {
         let settings = self.state.borrow().tool_settings();
         if let Err(error) = self.store.borrow().save_tool_settings(&settings) {
@@ -2094,6 +2343,7 @@ impl App {
         };
         self.canvas.set_color(&color);
         self.update_tool_ui();
+        self.persist_tool_settings();
     }
 
     fn activate_tool(self: &Rc<Self>, tool: Tool) {
@@ -2124,6 +2374,8 @@ impl App {
             self.canvas.area.grab_focus();
         }
         self.update_tool_ui();
+        self.refresh_presets();
+        self.persist_tool_settings();
     }
 
     fn update_tool_ui(&self) {
@@ -2188,6 +2440,7 @@ impl App {
         self.state.borrow_mut().adjusting = false;
 
         self.update_palette_ring(tool, &pen_color, &highlight_color);
+        self.refresh_presets();
     }
 
     /// Marks the palette swatch that matches the current colour. With the
