@@ -230,6 +230,12 @@ button.swatch.selected {
   border-color: alpha(@accent_color, 0.55);
 }
 
+.sumi-wheel button.wheel-item.wheel-item-active {
+  background-color: @accent_bg_color;
+  border-color: alpha(@accent_color, 0.85);
+  color: @accent_fg_color;
+}
+
 .sumi-wheel button.wheel-center {
   min-width: 42px;
   min-height: 42px;

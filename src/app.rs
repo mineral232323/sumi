@@ -136,6 +136,11 @@ impl ToolWheel {
                 "選択",
                 WheelAction::Tool(Tool::Select),
             ),
+            (
+                "sumi-shape-symbolic",
+                "図形",
+                WheelAction::Tool(Tool::Shape),
+            ),
             ("edit-undo-symbolic", "元に戻す", WheelAction::Undo),
             ("edit-redo-symbolic", "やり直す", WheelAction::Redo),
         ];
@@ -177,6 +182,19 @@ impl ToolWheel {
             buttons,
             center: center_button,
             position: Rc::new(Cell::new((0.0, 0.0))),
+        }
+    }
+
+    /// Ring the entry of the tool that is already active, so the wheel shows
+    /// the current state when it opens.
+    fn set_active_tool(&self, active: Tool) {
+        for item in &self.buttons {
+            let matches = matches!(item.action, WheelAction::Tool(tool) if tool == active);
+            if matches {
+                item.button.add_css_class("wheel-item-active");
+            } else {
+                item.button.remove_css_class("wheel-item-active");
+            }
         }
     }
 
@@ -317,9 +335,6 @@ pub fn build(application: &adw::Application) {
     canvas.area.set_vexpand(true);
 
     let toolbar = build_toolbar();
-    toolbar.root.set_halign(gtk::Align::Center);
-    toolbar.root.set_valign(gtk::Align::End);
-    toolbar.root.set_margin_bottom(22);
 
     let (page_pill, page_label, prev_btn, next_btn, add_page_btn) = build_page_pill();
     page_pill.set_halign(gtk::Align::Start);
@@ -328,10 +343,20 @@ pub fn build(application: &adw::Application) {
     page_pill.set_margin_top(18);
 
     let (zoom_pill, zoom_label) = build_zoom_pill();
+
+    // The toolbar and the zoom pill are both anchored to the bottom edge. They
+    // are stacked in two rows rather than sharing one, so the toolbar growing
+    // (shape picker, palettes) can never run into the pill at narrow widths.
+    // The pill is 18 px from the bottom and about 46 px tall, so the toolbar
+    // sits above it.
+    const ZOOM_PILL_ROW: i32 = 18 + 46;
     zoom_pill.set_halign(gtk::Align::End);
     zoom_pill.set_valign(gtk::Align::End);
     zoom_pill.set_margin_end(18);
     zoom_pill.set_margin_bottom(18);
+    toolbar.root.set_halign(gtk::Align::Center);
+    toolbar.root.set_valign(gtk::Align::End);
+    toolbar.root.set_margin_bottom(ZOOM_PILL_ROW + 8);
 
     let wheel = ToolWheel::new();
 
@@ -520,11 +545,13 @@ fn build_toolbar() -> Toolbar {
     let root = gtk::Box::new(Orientation::Horizontal, 7);
     root.add_css_class("sumi-toolbar");
 
+    // The order matches the 1-6 shortcuts: pen, marker, eraser, hand, select,
+    // shape.
     let pen = tool_button("sumi-pen-symbolic", "ペン (1)");
     let highlighter = tool_button("sumi-highlighter-symbolic", "マーカー (2)");
     let eraser = tool_button("sumi-eraser-symbolic", "消しゴム (3)");
-    let select = tool_button("sumi-select-symbolic", "選択 (5)");
     let hand = tool_button("sumi-hand-symbolic", "移動 (4)");
+    let select = tool_button("sumi-select-symbolic", "選択 (5)");
     let shape = tool_button("sumi-shape-symbolic", "図形 (6)");
     highlighter.set_group(Some(&pen));
     eraser.set_group(Some(&pen));
@@ -536,8 +563,8 @@ fn build_toolbar() -> Toolbar {
     root.append(&pen);
     root.append(&highlighter);
     root.append(&eraser);
-    root.append(&select);
     root.append(&hand);
+    root.append(&select);
     root.append(&shape);
     root.append(&separator());
 
@@ -1082,6 +1109,8 @@ impl App {
         let (x, y) = self.canvas.pointer_position();
         let width = self.canvas.area.width() as f64;
         let height = self.canvas.area.height() as f64;
+        let active = self.state.borrow().active_tool;
+        self.wheel.set_active_tool(active);
         self.wheel.open(x, y, width, height);
         self.canvas.area.grab_focus();
         if crate::canvas::input_debug_enabled() {
