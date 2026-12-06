@@ -485,16 +485,9 @@ impl State {
 
     /// Damage for one stroke, padded for its width and antialiasing.
     fn damage_stroke(&mut self, stroke: &Stroke) {
-        if let Some(bounds) = stroke_bounds(stroke) {
-            let pad = stroke.width + 2.0 / self.camera.zoom;
-            self.damage_world(Rect {
-                x: bounds.x - pad,
-                y: bounds.y - pad,
-                w: bounds.w + pad * 2.0,
-                h: bounds.h + pad * 2.0,
-            });
-        } else {
-            self.invalidate_ink();
+        match stroke_damage_bounds(stroke, self.camera.zoom) {
+            Some(rect) => self.damage_world(rect),
+            None => self.invalidate_ink(),
         }
     }
 
@@ -1387,6 +1380,9 @@ impl Canvas {
             };
         }
         self.area.queue_draw();
+        // The palette rings the colours the selection uses, so it has to hear
+        // about a selection made without any pointer event.
+        emit_view(&self.state);
     }
 
     pub fn copy_selection(&self) -> bool {
@@ -2190,8 +2186,9 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             let Some(note) = &s.note else {
                 return;
             };
+            // The preview lives in the overlay, so the cached scene stays valid
+            // and the whole canvas does not have to be redrawn per motion event.
             *current = note.clamp_to_page(&s.layout, *page, wx, wy);
-            s.cache_dirty = true;
         }
         Interaction::MoveSelection {
             page,
@@ -2240,8 +2237,17 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     for stroke in &moved {
                         s.path_cache.remove(&stroke.id);
                     }
-                    for stroke in &moved {
-                        s.damage_stroke(stroke);
+                    // A fast drag can jump far from the previous frame, so the
+                    // spot the selection left behind is repainted along with
+                    // the new one.
+                    let zoom = s.camera.zoom;
+                    let damage: Vec<Rect> = moved
+                        .iter()
+                        .chain(originals.iter().map(|(_, stroke)| stroke))
+                        .filter_map(|stroke| stroke_damage_bounds(stroke, zoom))
+                        .collect();
+                    for rect in damage {
+                        s.damage_world(rect);
                     }
                     s.bounds_dirty.set(true);
                 }
@@ -2595,6 +2601,19 @@ fn stroke_bounds(stroke: &Stroke) -> Option<Rect> {
         y: min_y,
         w: max_x - min_x,
         h: max_y - min_y,
+    })
+}
+
+/// Bounds of a stroke padded for its width and the antialiasing fringe, which
+/// is the region a repaint has to cover.
+fn stroke_damage_bounds(stroke: &Stroke, zoom: f64) -> Option<Rect> {
+    let bounds = stroke_bounds(stroke)?;
+    let pad = stroke.width + 2.0 / zoom;
+    Some(Rect {
+        x: bounds.x - pad,
+        y: bounds.y - pad,
+        w: bounds.w + pad * 2.0,
+        h: bounds.h + pad * 2.0,
     })
 }
 
@@ -4394,6 +4413,40 @@ mod tests {
             }
         }
         surface
+    }
+
+    #[test]
+    fn dragging_a_shape_preview_keeps_the_cache() {
+        let mut state = state_for_shapes();
+        pointer_down(&mut state, 100.0, 100.0, 0.5, false);
+        // The preview is drawn in the overlay, so a motion event must not force
+        // the whole cached scene to be rebuilt.
+        state.cache_dirty = false;
+        pointer_move(&mut state, 160.0, 140.0, 0.5);
+        assert!(!state.cache_dirty, "shape preview dirtied the cache");
+        pointer_move(&mut state, 220.0, 180.0, 0.5);
+        assert!(!state.cache_dirty, "shape preview dirtied the cache");
+    }
+
+    #[test]
+    fn moving_a_selection_damages_both_positions() {
+        let mut state = state_with_stroke();
+        state.selection = vec![1];
+        state.selection_page = Some(0);
+        pointer_down(&mut state, 15.0, 15.0, 0.5, false);
+        state.damage = None;
+        // A long jump in one event: the old spot has to be repainted as well as
+        // the new one, or the selection leaves a ghost behind.
+        pointer_move(&mut state, 215.0, 215.0, 0.5);
+        let damage = state.damage.expect("a move should damage the canvas");
+        assert!(
+            damage.x <= 10.0 && damage.y <= 10.0,
+            "damage {damage:?} misses the stroke's old position at 10,10"
+        );
+        assert!(
+            damage.x + damage.w >= 210.0 && damage.y + damage.h >= 210.0,
+            "damage {damage:?} misses the stroke's new position at 210,210"
+        );
     }
 
     #[test]
