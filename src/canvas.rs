@@ -25,6 +25,9 @@ const PRESSURE_RANGE: f64 = 0.45;
 /// switches to a round join.
 const MITER_LIMIT: f64 = 2.5;
 
+/// Gradient stop offsets of the infinite canvas paper, innermost first.
+const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
+
 /// Half-width of a pen stroke at one sample. `base` is the nominal width.
 fn pressure_half_width(base: f64, p: f64) -> f64 {
     let t = ((p - 0.5) * 2.0).clamp(-1.0, 1.0);
@@ -280,8 +283,12 @@ struct State {
     /// Camera the current cache was rendered with, so a pure pan can blit the
     /// old cache shifted instead of re-rendering the whole scene.
     cache_camera: Camera,
-    /// Cached paper gradient for the infinite canvas, keyed by viewport size.
-    background: Option<ImageSurface>,
+    /// Cached paper gradient for the infinite canvas, keyed by viewport size
+    /// and theme.
+    background: Option<(bool, ImageSurface)>,
+    /// Cached grid tile for the infinite canvas, keyed by theme and tile size,
+    /// so a frame only builds one when the zoom step or the theme changes.
+    grid_tile: Option<GridTile>,
     /// World-space region the cache must redraw, if only part of it changed.
     /// Lets committing a stroke repaint just that stroke instead of the whole
     /// visible scene.
@@ -336,6 +343,7 @@ impl State {
             cache_dirty: true,
             cache_camera: Camera::default(),
             background: None,
+            grid_tile: None,
             damage: None,
             path_cache: HashMap::new(),
             bounds_cache: RefCell::new(HashMap::new()),
@@ -2714,6 +2722,44 @@ fn snap_outward(rect: Rect, dpr: f64, max_w: f64, max_h: f64) -> Rect {
     }
 }
 
+/// Paper gradient stops and grid dot of the infinite canvas, in light and dark
+/// mode. Page notes already follow the theme; the infinite canvas used to stay
+/// cream, which is glaring in dark mode.
+struct InfinitePalette {
+    stops: [(f64, f64, f64); 3],
+    dot: (f64, f64, f64, f64),
+}
+
+/// The repeating grid tile of the infinite canvas, with the theme and pixel
+/// size it was built for.
+struct GridTile {
+    dark: bool,
+    size: i32,
+    surface: ImageSurface,
+}
+
+fn infinite_palette(dark: bool) -> InfinitePalette {
+    if dark {
+        InfinitePalette {
+            stops: [
+                (0.122, 0.126, 0.137),
+                (0.102, 0.106, 0.118),
+                (0.075, 0.079, 0.090),
+            ],
+            dot: (0.85, 0.87, 0.92, 0.20),
+        }
+    } else {
+        InfinitePalette {
+            stops: [
+                (0.988, 0.984, 0.969),
+                (0.973, 0.967, 0.949),
+                (0.949, 0.942, 0.922),
+            ],
+            dot: (0.10, 0.10, 0.11, 0.13),
+        }
+    }
+}
+
 fn union_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -3012,7 +3058,11 @@ impl State {
     fn draw_scene_culled(&mut self, ctx: &Context, w: f64, h: f64, sf: f64, cull: Option<Rect>) {
         let dark = style_is_dark();
         let Some(kind) = self.note.as_ref().map(|n| n.kind) else {
-            ctx.set_source_rgb(0.92, 0.915, 0.895);
+            if dark {
+                ctx.set_source_rgb(0.075, 0.08, 0.09);
+            } else {
+                ctx.set_source_rgb(0.92, 0.915, 0.895);
+            }
             let _ = ctx.paint();
             return;
         };
@@ -3023,7 +3073,7 @@ impl State {
         };
 
         if kind == NoteKind::Infinite {
-            self.draw_infinite_background(ctx, w, h);
+            self.draw_infinite_background(ctx, w, h, dark);
             ctx.save();
             ctx.translate(self.camera.tx, self.camera.ty);
             ctx.scale(self.camera.zoom, self.camera.zoom);
@@ -3058,14 +3108,17 @@ impl State {
         }
     }
 
-    fn draw_infinite_background(&mut self, ctx: &Context, w: f64, h: f64) {
-        // The paper gradient only depends on the viewport size, and painting a
-        // full-window radial gradient costs several milliseconds, so render it
-        // once and blit it afterwards.
+    fn draw_infinite_background(&mut self, ctx: &Context, w: f64, h: f64, dark: bool) {
+        let palette = infinite_palette(dark);
+        // The paper gradient only depends on the viewport size and the theme,
+        // and painting a full-window radial gradient costs several
+        // milliseconds, so render it once and blit it afterwards.
         let needs_gradient = self
             .background
             .as_ref()
-            .map(|surface| surface.width() != w as i32 || surface.height() != h as i32)
+            .map(|(theme, surface)| {
+                *theme != dark || surface.width() != w as i32 || surface.height() != h as i32
+            })
             .unwrap_or(true);
         if needs_gradient {
             if let Ok(surface) = ImageSurface::create(Format::ARgb32, w as i32, h as i32) {
@@ -3078,22 +3131,28 @@ impl State {
                         h * 0.42,
                         w.max(h) * 0.85,
                     );
-                    gradient.add_color_stop_rgb(0.0, 0.988, 0.984, 0.969);
-                    gradient.add_color_stop_rgb(0.65, 0.973, 0.967, 0.949);
-                    gradient.add_color_stop_rgb(1.0, 0.949, 0.942, 0.922);
+                    for (index, stop) in palette.stops.iter().enumerate() {
+                        gradient.add_color_stop_rgb(
+                            GRADIENT_OFFSETS[index],
+                            stop.0,
+                            stop.1,
+                            stop.2,
+                        );
+                    }
                     let _ = temp.set_source(&gradient);
                     let _ = temp.paint();
                 }
-                self.background = Some(surface);
+                self.background = Some((dark, surface));
             }
         }
         match &self.background {
-            Some(surface) => {
+            Some((_, surface)) => {
                 let _ = ctx.set_source_surface(surface, 0.0, 0.0);
                 let _ = ctx.paint();
             }
             None => {
-                ctx.set_source_rgb(0.97, 0.966, 0.949);
+                let stop = palette.stops[2];
+                ctx.set_source_rgb(stop.0, stop.1, stop.2);
                 let _ = ctx.paint();
             }
         }
@@ -3108,7 +3167,7 @@ impl State {
         // repeat it instead of building thousands of arcs every frame.
         let size = step.ceil().max(1.0);
         let scale = step / size;
-        let tile = self.grid_tile(size, scale);
+        let tile = self.grid_tile(size, scale, palette.dot, dark);
         let pattern = cairo::SurfacePattern::create(&tile);
         pattern.set_extend(cairo::Extend::Repeat);
         pattern.set_filter(cairo::Filter::Good);
@@ -3118,16 +3177,34 @@ impl State {
     }
 
     /// A `size`×`size` tile holding one grid dot, scaled by `scale` so the
-    /// repeating period is exactly the requested step.
-    fn grid_tile(&self, size: f64, scale: f64) -> ImageSurface {
-        let surface = ImageSurface::create(Format::ARgb32, size as i32, size as i32)
+    /// repeating period is exactly the requested step. Building it every frame
+    /// was pure waste: it only changes with the zoom step or the theme.
+    fn grid_tile(
+        &mut self,
+        size: f64,
+        scale: f64,
+        dot: (f64, f64, f64, f64),
+        dark: bool,
+    ) -> ImageSurface {
+        let px = size as i32;
+        if let Some(cached) = &self.grid_tile {
+            if cached.dark == dark && cached.size == px {
+                return cached.surface.clone();
+            }
+        }
+        let surface = ImageSurface::create(Format::ARgb32, px.max(1), px.max(1))
             .unwrap_or_else(|_| ImageSurface::create(Format::ARgb32, 1, 1).unwrap());
         if let Ok(ctx) = Context::new(&surface) {
-            ctx.set_source_rgba(0.10, 0.10, 0.11, 0.13);
+            ctx.set_source_rgba(dot.0, dot.1, dot.2, dot.3);
             ctx.new_sub_path();
             ctx.arc(0.0, 0.0, 1.05 / scale.max(1e-6), 0.0, TAU);
             let _ = ctx.fill();
         }
+        self.grid_tile = Some(GridTile {
+            dark,
+            size: px,
+            surface: surface.clone(),
+        });
         surface
     }
 
@@ -4333,6 +4410,61 @@ mod tests {
     }
 
     #[test]
+    fn infinite_canvas_follows_the_theme() {
+        // Dark mode used to leave the infinite canvas cream, which is glaring.
+        let mut light_state = State::new();
+        let mut light = ImageSurface::create(Format::ARgb32, 200, 200).unwrap();
+        {
+            let ctx = Context::new(&light).unwrap();
+            light_state.draw_infinite_background(&ctx, 200.0, 200.0, false);
+        }
+        let mut dark_state = State::new();
+        let mut dark = ImageSurface::create(Format::ARgb32, 200, 200).unwrap();
+        {
+            let ctx = Context::new(&dark).unwrap();
+            dark_state.draw_infinite_background(&ctx, 200.0, 200.0, true);
+        }
+        let light_middle = luminance(&mut light, 100, 100);
+        let dark_middle = luminance(&mut dark, 100, 100);
+        assert!(
+            light_middle > 200 && dark_middle < 60,
+            "light {light_middle} and dark {dark_middle} backgrounds should differ"
+        );
+    }
+
+    /// Identity of a surface, to tell a cached tile from a freshly built one.
+    fn surface_ptr(surface: &ImageSurface) -> usize {
+        use glib::translate::ToGlibPtr;
+        let surface: &cairo::Surface = surface;
+        surface.to_glib_none().0 as usize
+    }
+
+    /// Green channel of one pixel of an `ARgb32` surface.
+    fn luminance(surface: &mut ImageSurface, x: usize, y: usize) -> u8 {
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        data[y * stride + x * 4 + 1]
+    }
+
+    #[test]
+    fn grid_tile_is_reused_for_the_same_step_and_theme() {
+        let mut state = State::new();
+        let dot = infinite_palette(false).dot;
+        let first = state.grid_tile(28.0, 1.0, dot, false);
+        let again = state.grid_tile(28.0, 1.0, dot, false);
+        assert_eq!(
+            surface_ptr(&first),
+            surface_ptr(&again),
+            "the grid tile should not be rebuilt for the same step"
+        );
+        // A different step, or the other theme, needs a fresh tile.
+        let bigger = state.grid_tile(56.0, 0.875, dot, false);
+        assert_ne!(surface_ptr(&first), surface_ptr(&bigger));
+        let dark = state.grid_tile(56.0, 0.875, infinite_palette(true).dot, true);
+        assert_ne!(surface_ptr(&bigger), surface_ptr(&dark));
+    }
+
+    #[test]
     fn pressure_widens_the_line_where_the_pen_presses_harder() {
         let mut points = Vec::new();
         for i in 0..=40 {
@@ -4543,7 +4675,7 @@ mod tests {
         let surface = ImageSurface::create(Format::ARgb32, 400, 400).unwrap();
         {
             let ctx = Context::new(&surface).unwrap();
-            state.draw_infinite_background(&ctx, 400.0, 400.0);
+            state.draw_infinite_background(&ctx, 400.0, 400.0, false);
         }
         let mut surface = surface;
         let stride = surface.stride() as usize;
