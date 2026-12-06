@@ -2637,6 +2637,27 @@ fn segment_rect_intersects(x1: f64, y1: f64, x2: f64, y2: f64, rect: Rect) -> bo
     true
 }
 
+/// Snap `rect` outwards to device pixel boundaries. Clipping a redraw to a
+/// fractional rectangle makes Cairo antialias the clip edge, which leaves a
+/// half-covered column where the background bleeds into the paper, so every
+/// partial repaint is aligned to whole device pixels instead.
+fn snap_outward(rect: Rect, dpr: f64, max_w: f64, max_h: f64) -> Rect {
+    let left = (rect.x * dpr).floor() / dpr;
+    let top = (rect.y * dpr).floor() / dpr;
+    let right = ((rect.x + rect.w) * dpr).ceil() / dpr;
+    let bottom = ((rect.y + rect.h) * dpr).ceil() / dpr;
+    let left = left.max(0.0);
+    let top = top.max(0.0);
+    let right = right.min(max_w).max(left);
+    let bottom = bottom.min(max_h).max(top);
+    Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
 fn union_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -2749,6 +2770,7 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
                 let previous = if same_size { s.cache.take() } else { None };
                 s.repaint_cache(&surface, w, h, dpr, previous);
                 s.cache = Some(surface);
+                s.cache_dirty = false;
             }
         }
         if let Some(cache) = &s.cache {
@@ -2861,6 +2883,7 @@ impl State {
 
         let z = self.camera.zoom;
         for strip in strips {
+            let strip = snap_outward(strip, dpr, pw, ph);
             if strip.w <= 0.0 || strip.h <= 0.0 {
                 continue;
             }
@@ -2891,11 +2914,33 @@ impl State {
         if sw <= 0.0 || sh <= 0.0 {
             return;
         }
+        let screen = snap_outward(
+            Rect {
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
+            },
+            dpr,
+            w as f64,
+            h as f64,
+        );
+        if screen.w <= 0.0 || screen.h <= 0.0 {
+            return;
+        }
+        // Cull with the snapped range too, so the strokes drawn here cover the
+        // whole clipped area and nothing is left at the old positions.
+        let cull = Rect {
+            x: (screen.x - self.camera.tx) / z,
+            y: (screen.y - self.camera.ty) / z,
+            w: screen.w / z,
+            h: screen.h / z,
+        };
         ctx.save();
-        ctx.rectangle(sx, sy, sw, sh);
+        ctx.rectangle(screen.x, screen.y, screen.w, screen.h);
         ctx.clip();
         ctx.new_path();
-        self.draw_scene_culled(ctx, w as f64, h as f64, dpr, Some(region));
+        self.draw_scene_culled(ctx, w as f64, h as f64, dpr, Some(cull));
         ctx.restore();
     }
 
@@ -4091,6 +4136,74 @@ mod tests {
         state.cache_camera = state.camera;
         let fresh = render_state(&mut state, 640, 480, None);
         assert_close(damaged, fresh, "undo damage");
+    }
+
+    #[test]
+    fn fractional_damage_leaves_no_seam_on_a_paged_note() {
+        // A partially repainted region must land on whole device pixels, or the
+        // antialiased clip edge shows up as a 1px frame around the stroke.
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "seam");
+        note.add_page();
+        state.layout = note.layout();
+        state.note = Some(note);
+        state.width = 700;
+        state.height = 620;
+        state.camera = Camera {
+            tx: -40.3,
+            ty: -220.7,
+            zoom: 0.73,
+        };
+
+        state.cache_dirty = true;
+        let first = render_state(&mut state, 700, 620, None);
+        state.cache = Some(first);
+        state.cache_camera = state.camera;
+
+        let added = Stroke {
+            id: 7,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 4.0,
+            points: vec![
+                Point {
+                    x: 120.4,
+                    y: 260.6,
+                    p: 0.5,
+                },
+                Point {
+                    x: 300.7,
+                    y: 400.2,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+        };
+        state.note.as_mut().unwrap().pages[0]
+            .strokes
+            .push(added.clone());
+        state.bounds_dirty.set(true);
+        state.damage_stroke(&added);
+        let previous = state.cache.take();
+        let damaged = render_state(&mut state, 700, 620, previous);
+
+        state.cache = None;
+        state.cache_camera = state.camera;
+        let fresh = render_state(&mut state, 700, 620, None);
+
+        let mut damaged = damaged;
+        let mut fresh = fresh;
+        let a = pixels(&mut damaged);
+        let b = pixels(&mut fresh);
+        let differing = pixel_diff(&a, &b);
+        // A fractional clip leaves a half-covered edge column, which shows up
+        // as a seam of a few hundred bytes, so this has to be exact.
+        assert_eq!(
+            differing,
+            0,
+            "fractional damage repaint left {differing} of {} bytes off a full render",
+            a.len()
+        );
     }
 
     #[test]
