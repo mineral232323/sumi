@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -1917,39 +1918,48 @@ impl App {
                     return;
                 };
                 app.window.set_cursor_from_name(Some("wait"));
-                let inspected = pdf::inspect(&path);
-                app.window.set_cursor_from_name(None);
-                let (_count, sizes) = match inspected {
-                    Ok(value) => value,
-                    Err(error) => {
-                        app.toast(&error);
-                        return;
-                    }
-                };
-                app.flush_saves();
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("PDFノート")
-                    .to_string();
-                let mut note = Note::from_pdf(title, sizes);
-                match app.store.borrow().import_pdf(&note.id, &path) {
-                    Ok(name) => note.pdf_file = Some(name),
-                    Err(error) => {
-                        app.toast(&error);
-                        return;
-                    }
-                }
-                if let Err(error) = app.store.borrow().save_all(&note) {
-                    app.toast(&error);
-                    return;
-                }
-                app.state.borrow_mut().metas.insert(0, note.meta());
-                app.state.borrow_mut().active_id = Some(note.id.clone());
-                app.open_note(note);
+                // Reading the page sizes of a big PDF takes long enough that the
+                // busy cursor should be on screen first.
+                let busy = app.clone();
+                glib::idle_add_local_once(move || busy.import_pdf_file(path));
             },
         );
+    }
+
+    /// Read a chosen PDF into a new note. Runs from an idle callback so the
+    /// window can show the busy cursor while a large file is parsed.
+    fn import_pdf_file(self: &Rc<Self>, path: PathBuf) {
+        let inspected = pdf::inspect(&path);
+        self.window.set_cursor_from_name(None);
+        let (_count, sizes) = match inspected {
+            Ok(value) => value,
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
+        };
+        self.flush_saves();
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PDFノート")
+            .to_string();
+        let mut note = Note::from_pdf(title, sizes);
+        match self.store.borrow().import_pdf(&note.id, &path) {
+            Ok(name) => note.pdf_file = Some(name),
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
+        }
+        if let Err(error) = self.store.borrow().save_all(&note) {
+            self.toast(&error);
+            return;
+        }
+        self.state.borrow_mut().metas.insert(0, note.meta());
+        self.state.borrow_mut().active_id = Some(note.id.clone());
+        self.open_note(note);
     }
 
     fn export_pdf(self: &Rc<Self>) {
@@ -2002,12 +2012,18 @@ impl App {
                 };
 
                 app.window.set_cursor_from_name(Some("wait"));
-                let result = crate::export::export(&note, pdf.as_ref(), &path);
-                app.window.set_cursor_from_name(None);
-                match result {
-                    Ok(count) => app.toast(&format!("{count}ページをPDFに書き出しました")),
-                    Err(error) => app.toast(&error),
-                }
+                // Writing a long note out blocks the main loop, so let the busy
+                // cursor reach the screen before the work starts.
+                let busy = app.clone();
+                glib::idle_add_local_once(move || {
+                    busy.window.set_cursor_from_name(Some("wait"));
+                    let result = crate::export::export(&note, pdf.as_ref(), &path);
+                    busy.window.set_cursor_from_name(None);
+                    match result {
+                        Ok(count) => busy.toast(&format!("{count}ページをPDFに書き出しました")),
+                        Err(error) => busy.toast(&error),
+                    }
+                });
             },
         );
     }

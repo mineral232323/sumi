@@ -14,7 +14,7 @@ use crate::model::{
     hex_to_cairo, Note, NoteKind, Page, Point, Rect, ShapeKind, Stroke, StrokeTool, A4_RATIO,
     INFINITE_GRID, PAGE_WIDTH,
 };
-use crate::pdf::PdfDoc;
+use crate::pdf::{self, PdfDoc};
 
 /// How far stylus pressure may widen or narrow a pen stroke, as a fraction of
 /// the chosen size. Pressure 0.5 — what a mouse or touch screen reports — keeps
@@ -35,6 +35,46 @@ const UNDO_LIMIT: usize = 400;
 
 /// Gradient stop offsets of the infinite canvas paper, innermost first.
 const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
+
+/// Bitmap scales a PDF page may be rendered at. Snapping to a ladder means a
+/// small zoom step reuses the bitmaps already rendered instead of re-rendering.
+const PDF_SCALE_STEPS: [f64; 8] = [0.5, 0.7, 1.0, 1.4, 2.0, 2.8, 3.6, 4.0];
+
+/// Pages kept rendered either side of the visible ones, and the hard cap on how
+/// many bitmaps stay in memory at once.
+const PDF_MARGIN_PAGES: usize = 2;
+const PDF_CACHE_PAGES: usize = 8;
+/// Pages that may be queued for the render thread at the same time.
+const PDF_MAX_PENDING: usize = 6;
+
+/// The range of pages whose bitmaps stay in memory: the visible ones plus a
+/// margin either side, narrowed down until it fits under the cache cap.
+fn pdf_keep_window(first: usize, last: usize, page_count: usize) -> (usize, usize) {
+    let highest = page_count.saturating_sub(1);
+    let mut radius = PDF_MARGIN_PAGES;
+    loop {
+        let lo = first.saturating_sub(radius);
+        let hi = (last + radius).min(highest);
+        if (hi - lo + 1) <= PDF_CACHE_PAGES || radius == 0 {
+            return (lo, hi.max(lo));
+        }
+        radius -= 1;
+    }
+}
+
+/// The bitmap scale to render a PDF page at for a given zoom, rounded up the
+/// ladder so text stays sharp after a zoom step without re-rendering often.
+fn pdf_scale_for(zoom: f64) -> f64 {
+    let wanted = zoom.clamp(
+        PDF_SCALE_STEPS[0],
+        PDF_SCALE_STEPS[PDF_SCALE_STEPS.len() - 1],
+    );
+    PDF_SCALE_STEPS
+        .iter()
+        .copied()
+        .find(|step| *step >= wanted - 1e-9)
+        .unwrap_or(*PDF_SCALE_STEPS.last().unwrap())
+}
 
 /// Half-width of a pen stroke at one sample. `base` is the nominal width.
 fn pressure_half_width(base: f64, p: f64) -> f64 {
@@ -318,6 +358,13 @@ struct State {
 
     pdf_pages: HashMap<usize, CachedPdf>,
     pdf_scale: f64,
+    /// Pages handed to the render thread, with the zoom epoch they belong to.
+    pdf_pending: HashSet<(u64, usize)>,
+    /// Bumped whenever the rendered bitmaps are thrown away, so late results
+    /// for the previous zoom are ignored.
+    pdf_generation: u64,
+    /// Whether a timer is already watching for finished pages.
+    pdf_polling: bool,
 
     on_changed: Option<Rc<dyn Fn()>>,
     on_view: Option<Rc<dyn Fn(ViewInfo)>>,
@@ -368,6 +415,9 @@ impl State {
             scratch_ctx,
             pdf_pages: HashMap::new(),
             pdf_scale: 0.0,
+            pdf_pending: HashSet::new(),
+            pdf_generation: 0,
+            pdf_polling: false,
             on_changed: None,
             on_view: None,
         }
@@ -1320,6 +1370,8 @@ impl Canvas {
             s.damage = None;
             s.pdf_pages.clear();
             s.pdf_scale = 0.0;
+            s.pdf_pending.clear();
+            s.pdf_generation = s.pdf_generation.wrapping_add(1);
             s.cache_dirty = true;
             s.needs_fit = true;
             s.fit_camera();
@@ -2957,6 +3009,7 @@ fn clamp_translation(bounds: Rect, target: Rect, dx: f64, dy: f64) -> (f64, f64)
 #[allow(unused_must_use)]
 fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i32, h: i32) {
     let mut pending_view = false;
+    let watch_pdf;
     {
         let mut s = state.borrow_mut();
         if s.width != w || s.height != h {
@@ -3027,10 +3080,66 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             s.draw_scene(ctx, w as f64, h as f64, sf as f64);
         }
         s.draw_overlay(ctx);
+        // A page still being rendered will need a repaint once it lands, so
+        // watch for it unless a watch is already running.
+        watch_pdf = !s.pdf_pending.is_empty() && !s.pdf_polling;
+        if watch_pdf {
+            s.pdf_polling = true;
+        }
     }
     if pending_view {
         emit_view(state);
     }
+    if watch_pdf {
+        watch_rendered_pages(area, state);
+    }
+}
+
+/// Collect PDF pages from the render thread until none are outstanding. Each
+/// page that arrives marks the frame dirty, so the blank paper it was showing
+/// fills in without waiting for the next input event.
+fn watch_rendered_pages(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+    let weak = Rc::downgrade(state);
+    let area = area.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let mut arrived = false;
+        while let Some(done) = pdf::next_rendered() {
+            let mut s = state.borrow_mut();
+            if done.generation != s.pdf_generation {
+                // Rendered for a zoom or note that has already been replaced.
+                continue;
+            }
+            s.pdf_pending.remove(&(done.generation, done.index));
+            if let Some(page) = done.page {
+                s.pdf_pages.insert(
+                    done.index,
+                    CachedPdf {
+                        surface: page.into_inner(),
+                    },
+                );
+                s.cache_dirty = true;
+                arrived = true;
+            }
+        }
+        let idle = {
+            let mut s = state.borrow_mut();
+            s.pdf_polling = !s.pdf_pending.is_empty();
+            s.pdf_pending.is_empty()
+        };
+        if arrived {
+            if let Some(area) = area.upgrade() {
+                area.queue_draw();
+            }
+        }
+        if idle {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// Whether the app is in dark mode. Rendering is also exercised by tests,
@@ -3447,13 +3556,14 @@ impl State {
         if self.note.as_ref().map(|n| n.kind) != Some(NoteKind::Pdf) {
             return;
         }
-        let Some(pdf) = &self.pdf else {
+        let Some(path) = self.pdf.as_ref().map(|pdf| pdf.path().to_path_buf()) else {
             return;
         };
-        let target = (self.camera.zoom * sf).clamp(0.45, 2.5);
-        if self.pdf_scale <= 0.0 || target > self.pdf_scale * 1.25 || target < self.pdf_scale * 0.42
-        {
+        let target = pdf_scale_for(self.camera.zoom * sf);
+        if self.pdf_scale <= 0.0 || (target - self.pdf_scale).abs() > 1e-9 {
             self.pdf_pages.clear();
+            self.pdf_pending.clear();
+            self.pdf_generation = self.pdf_generation.wrapping_add(1);
             self.pdf_scale = target;
         }
         let z = self.camera.zoom;
@@ -3470,14 +3580,30 @@ impl State {
             .filter(|(_, r)| r.intersects(x0, y0, x1 - x0, y1 - y0))
             .map(|(i, _)| i)
             .collect();
+        let (Some(&first), Some(&last)) = (visible.first(), visible.last()) else {
+            return;
+        };
+
+        let (lo, hi) = pdf_keep_window(first, last, self.layout.len());
+        self.pdf_pages.retain(|index, _| (lo..=hi).contains(index));
+        self.pdf_pending
+            .retain(|(_, index)| (lo..=hi).contains(index));
+
         for &index in &visible {
-            if !self.pdf_pages.contains_key(&index) {
-                if let Some(surface) = pdf.render(index, PAGE_WIDTH * target) {
-                    self.pdf_pages.insert(index, CachedPdf { surface });
-                }
+            if self.pdf_pages.contains_key(&index) || self.pdf_pending.len() >= PDF_MAX_PENDING {
+                continue;
             }
+            let key = (self.pdf_generation, index);
+            if !self.pdf_pending.insert(key) {
+                continue;
+            }
+            pdf::request_render(pdf::RenderJob {
+                path: path.clone(),
+                index,
+                generation: self.pdf_generation,
+                width_px: PAGE_WIDTH * target,
+            });
         }
-        self.pdf_pages.retain(|i, _| visible.contains(i));
     }
 
     fn ensure_path(&mut self, page: usize, index: usize) -> Option<&CachedPath> {
@@ -4343,6 +4469,31 @@ fn smooth_points(points: &[Point]) -> Vec<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_pages_either_side_of_the_visible_ones_stay_cached() {
+        // A single visible page keeps its neighbours, so paging back and forth
+        // does not re-render.
+        assert_eq!(pdf_keep_window(4, 4, 20), (2, 6));
+        // At either end the window clamps instead of wrapping.
+        assert_eq!(pdf_keep_window(0, 0, 20), (0, 2));
+        assert_eq!(pdf_keep_window(19, 19, 20), (17, 19));
+        // A window wider than the cap shrinks to the pages that are on screen.
+        assert_eq!(pdf_keep_window(5, 15, 40), (5, 15));
+        // The whole document fits when it is small enough.
+        assert_eq!(pdf_keep_window(1, 2, 4), (0, 3));
+    }
+
+    #[test]
+    fn pdf_scale_snaps_to_the_sharpest_step_that_covers_the_zoom() {
+        assert_eq!(pdf_scale_for(0.9), 1.0);
+        assert_eq!(pdf_scale_for(1.0), 1.0);
+        assert_eq!(pdf_scale_for(1.01), 1.4);
+        // Beyond the ladder the pages still render at the top step rather than
+        // shrinking back, which keeps text readable when zoomed far in.
+        assert_eq!(pdf_scale_for(6.0), 4.0);
+        assert_eq!(pdf_scale_for(0.1), 0.5);
+    }
 
     fn state_with_stroke() -> State {
         let mut state = State::new();
