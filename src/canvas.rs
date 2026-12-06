@@ -16,6 +16,43 @@ use crate::model::{
 };
 use crate::pdf::PdfDoc;
 
+/// How far stylus pressure may widen or narrow a pen stroke, as a fraction of
+/// the chosen size. Pressure 0.5 — what a mouse or touch screen reports — keeps
+/// the plain width, so pointer drawings look exactly as they did before.
+const PRESSURE_RANGE: f64 = 0.45;
+
+/// Longest miter the pressure outline allows at a sharp corner before it
+/// switches to a round join.
+const MITER_LIMIT: f64 = 2.5;
+
+/// Half-width of a pen stroke at one sample. `base` is the nominal width.
+fn pressure_half_width(base: f64, p: f64) -> f64 {
+    let t = ((p - 0.5) * 2.0).clamp(-1.0, 1.0);
+    (base.max(0.4) * 0.5 * (1.0 + PRESSURE_RANGE * t)).max(0.2)
+}
+
+/// Whether the stroke has to be drawn as a pressure-widened outline. Shapes are
+/// geometric, and a stroke whose samples all carry one pressure (mouse, touch)
+/// is drawn as a plain round-capped line.
+fn pressure_varies(stroke: &Stroke) -> bool {
+    if stroke.shape.is_some() || stroke.tool != StrokeTool::Pen {
+        return false;
+    }
+    let Some(first) = stroke.points.first() else {
+        return false;
+    };
+    stroke.points.iter().any(|p| (p.p - first.p).abs() > 0.02)
+}
+
+/// Largest half-width the stroke can paint with, used for bounds and damage.
+fn stroke_max_half_width(stroke: &Stroke) -> f64 {
+    if pressure_varies(stroke) {
+        stroke.width.max(0.4) * 0.5 * (1.0 + PRESSURE_RANGE)
+    } else {
+        stroke.width.max(0.4) * 0.5
+    }
+}
+
 pub(crate) fn input_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("SUMI_DEBUG_INPUT").is_some())
@@ -2542,7 +2579,7 @@ fn rect_from_points(a: (f64, f64), b: (f64, f64)) -> Rect {
 
 fn stroke_bounds(stroke: &Stroke) -> Option<Rect> {
     let first = stroke.points.first()?;
-    let margin = stroke.width.max(0.4) * 0.5;
+    let margin = stroke_max_half_width(stroke);
     let mut min_x = first.x - margin;
     let mut max_x = first.x + margin;
     let mut min_y = first.y - margin;
@@ -3391,11 +3428,15 @@ impl State {
                                     if let Some(path) = self.path_cache.get(&stroke.id) {
                                         ctx.new_path();
                                         ctx.append_path(&path.path);
-                                        ctx.set_line_width((stroke.width + 0.5).max(0.4));
-                                        ctx.set_line_cap(cairo::LineCap::Round);
-                                        ctx.set_line_join(cairo::LineJoin::Round);
                                         ctx.set_source_rgba(0.58, 0.60, 0.63, 1.0);
-                                        let _ = ctx.stroke();
+                                        if pressure_varies(stroke) {
+                                            let _ = ctx.fill();
+                                        } else {
+                                            ctx.set_line_width((stroke.width + 0.5).max(0.4));
+                                            ctx.set_line_cap(cairo::LineCap::Round);
+                                            ctx.set_line_join(cairo::LineJoin::Round);
+                                            let _ = ctx.stroke();
+                                        }
                                     }
                                 }
                             }
@@ -3449,11 +3490,15 @@ impl State {
                                 {
                                     ctx.new_path();
                                     ctx.append_path(&path.path);
-                                    ctx.set_line_width((stroke.width + 5.0 / zoom).max(1.0));
-                                    ctx.set_line_cap(cairo::LineCap::Round);
-                                    ctx.set_line_join(cairo::LineJoin::Round);
                                     ctx.set_source_rgba(0.20, 0.48, 0.95, 0.28);
-                                    let _ = ctx.stroke();
+                                    if pressure_varies(stroke) {
+                                        let _ = ctx.fill();
+                                    } else {
+                                        ctx.set_line_width((stroke.width + 5.0 / zoom).max(1.0));
+                                        ctx.set_line_cap(cairo::LineCap::Round);
+                                        ctx.set_line_join(cairo::LineJoin::Round);
+                                        let _ = ctx.stroke();
+                                    }
                                 }
                             }
                         }
@@ -3545,11 +3590,17 @@ fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64) {
     ctx.set_line_join(cairo::LineJoin::Round);
 }
 
+/// Paint a built path. A pressure-varying stroke stores its filled outline, so
+/// it is filled rather than stroked.
 fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64) {
     set_stroke_style(ctx, stroke, alpha);
     ctx.new_path();
     ctx.append_path(path);
-    let _ = ctx.stroke();
+    if pressure_varies(stroke) {
+        let _ = ctx.fill();
+    } else {
+        let _ = ctx.stroke();
+    }
 }
 
 /// Draw a stroke directly in the context's current user space. Used by the PDF
@@ -3558,7 +3609,11 @@ pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
     set_stroke_style(ctx, stroke, alpha);
     ctx.new_path();
     build_stroke_path(ctx, stroke);
-    let _ = ctx.stroke();
+    if pressure_varies(stroke) {
+        let _ = ctx.fill();
+    } else {
+        let _ = ctx.stroke();
+    }
 }
 
 /// Hit test against a stroke, using an already-computed bounding box.
@@ -3737,6 +3792,10 @@ fn build_live_stroke_path(ctx: &Context, stroke: &Stroke) {
     if points.is_empty() {
         return;
     }
+    if pressure_varies(stroke) {
+        append_pressure_outline(ctx, &points, stroke.width);
+        return;
+    }
     if points.len() == 1 {
         let (x, y) = (points[0].x, points[0].y);
         ctx.move_to(x, y);
@@ -3755,6 +3814,10 @@ pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
     if points.is_empty() {
         return;
     }
+    if pressure_varies(stroke) {
+        append_pressure_outline(ctx, &points, stroke.width);
+        return;
+    }
     if points.len() == 1 {
         let (x, y) = (points[0].x, points[0].y);
         // A tiny segment plus round caps renders as a dot.
@@ -3763,6 +3826,118 @@ pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
         return;
     }
     append_centripetal_spline(ctx, &points);
+}
+
+/// Closed outline of a pen stroke whose width follows the pressure at each
+/// sample, so it can be filled. Offsetting the centre line both ways and
+/// filling the result gives the tapered line a real pen leaves behind; the
+/// segments of the resulting path are winding-filled as one shape, so the
+/// overlaps between the body, the caps and the sharp joins leave no seams.
+fn append_pressure_outline(ctx: &Context, points: &[Point], base: f64) {
+    // Repeated samples carry no direction, and a zero-length segment would make
+    // the offset normal undefined.
+    let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len());
+    for point in points {
+        let radius = pressure_half_width(base, point.p);
+        match samples.last() {
+            Some(last) if (last.0 - point.x).abs() < 1e-6 && (last.1 - point.y).abs() < 1e-6 => {
+                // Keep the narrower half-width of the coincident samples.
+                if let Some(last) = samples.last_mut() {
+                    if radius < last.2 {
+                        last.2 = radius;
+                    }
+                }
+            }
+            _ => samples.push((point.x, point.y, radius)),
+        }
+    }
+    match samples.len() {
+        0 => return,
+        1 => {
+            let (x, y, r) = samples[0];
+            ctx.arc(x, y, r, 0.0, TAU);
+            return;
+        }
+        _ => {}
+    }
+
+    let n = samples.len();
+    let dir = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        (dx / len, dy / len)
+    };
+    let mut left: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut right: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut joins: Vec<(f64, f64, f64)> = Vec::new();
+    for i in 0..n {
+        let (x, y, r) = samples[i];
+        let (mut nx, mut ny, mut miter) = (0.0, 0.0, 1.0);
+        match (i > 0, i + 1 < n) {
+            (true, true) => {
+                let into = dir(samples[i - 1], samples[i]);
+                let out = dir(samples[i], samples[i + 1]);
+                // Bisector of the two directions, so the offset edges meet.
+                let (mut bx, mut by) = (into.0 + out.0, into.1 + out.1);
+                let len = (bx * bx + by * by).sqrt();
+                if len < 1e-6 {
+                    (bx, by) = into;
+                } else {
+                    bx /= len;
+                    by /= len;
+                }
+                nx = -by;
+                ny = bx;
+                // `cos` is the cosine of the turn; a miter has to be
+                // 1 / sin(half the interior angle) long, and the interior angle
+                // is PI minus the turn, so sin(theta / 2) = sqrt((1 + cos) / 2).
+                let cos = (into.0 * out.0 + into.1 * out.1).clamp(-1.0, 1.0);
+                let sin_half = (((1.0 + cos) * 0.5).max(0.0)).sqrt().max(1e-6);
+                let needed = 1.0 / sin_half;
+                if needed <= MITER_LIMIT {
+                    miter = needed;
+                } else {
+                    // Too sharp for a miter: cap the offset and round the join.
+                    joins.push((x, y, r));
+                }
+            }
+            (false, true) => {
+                let out = dir(samples[i], samples[i + 1]);
+                nx = -out.1;
+                ny = out.0;
+            }
+            (true, false) => {
+                let into = dir(samples[i - 1], samples[i]);
+                nx = -into.1;
+                ny = into.0;
+            }
+            _ => {}
+        }
+        left.push((x + nx * r * miter, y + ny * r * miter));
+        right.push((x - nx * r * miter, y - ny * r * miter));
+    }
+
+    ctx.move_to(left[0].0, left[0].1);
+    for point in &left[1..] {
+        ctx.line_to(point.0, point.1);
+    }
+    for point in right.iter().rev() {
+        ctx.line_to(point.0, point.1);
+    }
+    ctx.close_path();
+
+    // Round caps and rounded joins, as extra subpaths. They run the other way
+    // round from the body outline, so the nonzero fill rule adds them instead
+    // of punching holes where they overlap it.
+    for &(x, y, r) in [samples[0], samples[n - 1]].iter() {
+        ctx.new_sub_path();
+        ctx.arc_negative(x, y, r, 0.0, -TAU);
+    }
+    for &(x, y, r) in &joins {
+        ctx.new_sub_path();
+        ctx.arc_negative(x, y, r, 0.0, -TAU);
+    }
 }
 
 /// Append a centripetal Catmull-Rom spline as cubic Beziers, one curve per
@@ -4136,6 +4311,89 @@ mod tests {
         state.cache_camera = state.camera;
         let fresh = render_state(&mut state, 640, 480, None);
         assert_close(damaged, fresh, "undo damage");
+    }
+
+    #[test]
+    fn pressure_widens_the_line_where_the_pen_presses_harder() {
+        let mut points = Vec::new();
+        for i in 0..=40 {
+            let t = i as f64 / 40.0;
+            points.push(Point {
+                x: 10.0 + t * 80.0,
+                y: 50.0,
+                p: 0.1 + t * 0.8,
+            });
+        }
+        let stroke = Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 6.0,
+            points,
+            shape: None,
+        };
+        assert!(pressure_varies(&stroke));
+        let mut surface = rasterize_stroke(&stroke, 100);
+        let light = ink_column(&mut surface, 16);
+        let heavy = ink_column(&mut surface, 84);
+        assert!(
+            heavy > light + 2,
+            "pressure should widen the line: {light} rows at the light end, {heavy} at the heavy end"
+        );
+        // The outline still covers the whole centre line.
+        for x in (12..=88).step_by(4) {
+            assert!(ink_column(&mut surface, x) > 0, "gap at x={x}");
+        }
+    }
+
+    #[test]
+    fn uniform_pressure_keeps_the_plain_line() {
+        let stroke = Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 6.0,
+            points: (0..=20)
+                .map(|i| Point {
+                    x: 10.0 + i as f64 * 4.0,
+                    y: 50.0,
+                    p: 0.5,
+                })
+                .collect(),
+            shape: None,
+        };
+        assert!(!pressure_varies(&stroke));
+        let mut surface = rasterize_stroke(&stroke, 100);
+        for x in [20usize, 50, 80] {
+            let rows = ink_column(&mut surface, x);
+            assert!((5..=7).contains(&rows), "width at x={x} is {rows} rows");
+        }
+    }
+
+    /// Number of inked rows in column `x` of an `A8` surface.
+    fn ink_column(surface: &mut ImageSurface, x: usize) -> usize {
+        let stride = surface.stride() as usize;
+        let height = surface.height() as usize;
+        let data = surface.data().unwrap();
+        (0..height)
+            .filter(|row| data[row * stride + x] > 96)
+            .count()
+    }
+
+    fn rasterize_stroke(stroke: &Stroke, size: i32) -> ImageSurface {
+        let surface = ImageSurface::create(Format::A8, size, size).unwrap();
+        {
+            let ctx = Context::new(&surface).unwrap();
+            set_stroke_style(&ctx, stroke, 1.0);
+            ctx.new_path();
+            build_stroke_path(&ctx, stroke);
+            if pressure_varies(stroke) {
+                ctx.fill().unwrap();
+            } else {
+                ctx.stroke().unwrap();
+            }
+        }
+        surface
     }
 
     #[test]
