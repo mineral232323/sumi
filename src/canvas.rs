@@ -11,10 +11,10 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::{
-    hex_to_cairo, Note, NoteKind, Page, Point, Rect, ShapeKind, Stroke, StrokeTool, A4_RATIO,
-    INFINITE_GRID, PAGE_WIDTH,
+    hex_to_cairo, Note, NoteKind, Page, PaperPattern, PaperSize, Point, Rect, ShapeKind, Stroke,
+    StrokeTool, A4_RATIO, INFINITE_GRID, PAGE_WIDTH,
 };
-use crate::pdf::PdfDoc;
+use crate::pdf::{self, PdfDoc};
 
 /// How far stylus pressure may widen or narrow a pen stroke, as a fraction of
 /// the chosen size. Pressure 0.5 — what a mouse or touch screen reports — keeps
@@ -29,8 +29,52 @@ const MITER_LIMIT: f64 = 2.5;
 /// enough that a curve stays smooth, coarse enough to keep the path small.
 const OUTLINE_SPACING: f64 = 0.75;
 
+/// How many undo steps are kept. Ink actions are small, but a long session
+/// would otherwise grow the stack without limit.
+const UNDO_LIMIT: usize = 400;
+
 /// Gradient stop offsets of the infinite canvas paper, innermost first.
 const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
+
+/// Bitmap scales a PDF page may be rendered at. Snapping to a ladder means a
+/// small zoom step reuses the bitmaps already rendered instead of re-rendering.
+const PDF_SCALE_STEPS: [f64; 8] = [0.5, 0.7, 1.0, 1.4, 2.0, 2.8, 3.6, 4.0];
+
+/// Pages kept rendered either side of the visible ones, and the hard cap on how
+/// many bitmaps stay in memory at once.
+const PDF_MARGIN_PAGES: usize = 2;
+const PDF_CACHE_PAGES: usize = 8;
+/// Pages that may be queued for the render thread at the same time.
+const PDF_MAX_PENDING: usize = 6;
+
+/// The range of pages whose bitmaps stay in memory: the visible ones plus a
+/// margin either side, narrowed down until it fits under the cache cap.
+fn pdf_keep_window(first: usize, last: usize, page_count: usize) -> (usize, usize) {
+    let highest = page_count.saturating_sub(1);
+    let mut radius = PDF_MARGIN_PAGES;
+    loop {
+        let lo = first.saturating_sub(radius);
+        let hi = (last + radius).min(highest);
+        if (hi - lo + 1) <= PDF_CACHE_PAGES || radius == 0 {
+            return (lo, hi.max(lo));
+        }
+        radius -= 1;
+    }
+}
+
+/// The bitmap scale to render a PDF page at for a given zoom, rounded up the
+/// ladder so text stays sharp after a zoom step without re-rendering often.
+fn pdf_scale_for(zoom: f64) -> f64 {
+    let wanted = zoom.clamp(
+        PDF_SCALE_STEPS[0],
+        PDF_SCALE_STEPS[PDF_SCALE_STEPS.len() - 1],
+    );
+    PDF_SCALE_STEPS
+        .iter()
+        .copied()
+        .find(|step| *step >= wanted - 1e-9)
+        .unwrap_or(*PDF_SCALE_STEPS.last().unwrap())
+}
 
 /// Half-width of a pen stroke at one sample. `base` is the nominal width.
 fn pressure_half_width(base: f64, p: f64) -> f64 {
@@ -123,15 +167,7 @@ fn next_stroke_id() -> u64 {
     NEXT_STROKE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool {
-    Pen,
-    Highlighter,
-    Eraser,
-    Shape,
-    Select,
-    Hand,
-}
+pub use crate::model::Tool;
 
 #[derive(Clone, Debug)]
 pub struct ViewInfo {
@@ -181,9 +217,11 @@ enum Interaction {
     },
     Select {
         page: usize,
-        start: (f64, f64),
         current: (f64, f64),
         additive: bool,
+        /// The freehand path of the lasso: the area it encloses is what gets
+        /// selected.
+        path: Vec<(f64, f64)>,
     },
     Shape {
         page: usize,
@@ -227,6 +265,29 @@ enum Action {
     AddPage {
         index: usize,
     },
+    /// A page put in at `index`, kept so undo can lift it out again.
+    PageInsert {
+        index: usize,
+        page: Page,
+        size: [f64; 2],
+    },
+    /// A page taken out of `index`, kept so undo can put it back.
+    PageRemove {
+        index: usize,
+        page: Page,
+        size: [f64; 2],
+    },
+    PageMove {
+        from: usize,
+        to: usize,
+    },
+    /// The paper of one page changed; both sides are kept for undo.
+    PagePaper {
+        index: usize,
+        pattern: PaperPattern,
+        size: [f64; 2],
+        previous: (PaperPattern, [f64; 2]),
+    },
     AddStrokes {
         page: usize,
         items: Vec<(usize, Stroke)>,
@@ -248,6 +309,16 @@ struct CachedPdf {
     surface: ImageSurface,
 }
 
+/// Which pages a save has to write. `All` covers changes that are not about one
+/// page's ink — a fresh note, a page added or removed — where the save cannot
+/// tell which rows are stale.
+#[derive(Default)]
+enum Changed {
+    #[default]
+    All,
+    Pages(HashSet<usize>),
+}
+
 struct State {
     note: Option<Note>,
     pdf: Option<PdfDoc>,
@@ -263,12 +334,20 @@ struct State {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
+    /// Whether the shape tool fills what it draws.
+    shape_filled: bool,
+    /// Whether the eraser only takes highlighter strokes.
+    eraser_marker_only: bool,
+    /// Shift held: shapes snap to squares, circles and 45 degree lines.
+    shift_down: bool,
 
     interaction: Interaction,
     cursor: Option<(f64, f64)>,
     space_down: bool,
     pinching: bool,
     touch_suppressed: bool,
+    /// One finger on the touchscreen pans instead of drawing.
+    touch_pan: bool,
 
     /// Temporary tool selected by a stylus barrel button or the eraser tip.
     stylus_tool: Option<Tool>,
@@ -297,6 +376,8 @@ struct State {
     /// Lets committing a stroke repaint just that stroke instead of the whole
     /// visible scene.
     damage: Option<Rect>,
+    /// Pages whose ink changed since the last successful save.
+    changed: Changed,
     path_cache: HashMap<u64, CachedPath>,
     /// World-space bounds per stroke id, rebuilt when the ink changes. Keeps
     /// eraser/selection hit testing from re-walking every point each move.
@@ -308,6 +389,13 @@ struct State {
 
     pdf_pages: HashMap<usize, CachedPdf>,
     pdf_scale: f64,
+    /// Pages handed to the render thread, with the zoom epoch they belong to.
+    pdf_pending: HashSet<(u64, usize)>,
+    /// Bumped whenever the rendered bitmaps are thrown away, so late results
+    /// for the previous zoom are ignored.
+    pdf_generation: u64,
+    /// Whether a timer is already watching for finished pages.
+    pdf_polling: bool,
 
     on_changed: Option<Rc<dyn Fn()>>,
     on_view: Option<Rc<dyn Fn(ViewInfo)>>,
@@ -331,11 +419,15 @@ impl State {
             highlighter_size: 20.0,
             eraser_size: 26.0,
             shape_kind: ShapeKind::Line,
+            shape_filled: false,
+            eraser_marker_only: false,
+            shift_down: false,
             interaction: Interaction::None,
             cursor: None,
             space_down: false,
             pinching: false,
             touch_suppressed: false,
+            touch_pan: false,
             stylus_tool: None,
             stylus_buttons: Vec::new(),
             undo: Vec::new(),
@@ -349,6 +441,7 @@ impl State {
             background: None,
             grid_tile: None,
             damage: None,
+            changed: Changed::All,
             path_cache: HashMap::new(),
             bounds_cache: RefCell::new(HashMap::new()),
             bounds_dirty: Cell::new(true),
@@ -356,6 +449,9 @@ impl State {
             scratch_ctx,
             pdf_pages: HashMap::new(),
             pdf_scale: 0.0,
+            pdf_pending: HashSet::new(),
+            pdf_generation: 0,
+            pdf_polling: false,
             on_changed: None,
             on_view: None,
         }
@@ -503,6 +599,59 @@ impl State {
         }
     }
 
+    /// Record that the ink of `page` changed and has to be written next time.
+    fn mark_page_changed(&mut self, page: usize) {
+        if let Changed::Pages(pages) = &mut self.changed {
+            pages.insert(page);
+        }
+    }
+
+    /// Record a change the save cannot pin to one page's ink.
+    fn mark_all_changed(&mut self) {
+        self.changed = Changed::All;
+    }
+
+    /// Record the page an action touched, so undo and redo only dirty that one.
+    fn mark_action_changed(&mut self, action: &Action) {
+        match action {
+            Action::AddStroke { page, .. }
+            | Action::Erase { page, .. }
+            | Action::AddStrokes { page, .. }
+            | Action::MoveStrokes { page, .. }
+            | Action::RecolorStrokes { page, .. } => self.mark_page_changed(*page),
+            Action::AddPage { .. }
+            | Action::PageInsert { .. }
+            | Action::PageRemove { .. }
+            | Action::PageMove { .. }
+            | Action::PagePaper { .. } => self.mark_all_changed(),
+        }
+    }
+
+    /// Pages a save has to write: `None` when it cannot tell and the whole note
+    /// has to be rewritten.
+    fn changed_pages(&self) -> Option<Vec<usize>> {
+        let Changed::Pages(dirty) = &self.changed else {
+            return None;
+        };
+        let mut list: Vec<usize> = dirty.iter().copied().collect();
+        list.sort_unstable();
+        Some(list)
+    }
+
+    /// Forget the pending changes once they are on disk.
+    fn mark_saved(&mut self) {
+        self.changed = Changed::Pages(HashSet::new());
+    }
+
+    /// Record an undoable action, dropping the oldest step once the stack is
+    /// full.
+    fn push_undo(&mut self, action: Action) {
+        if self.undo.len() >= UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(action);
+    }
+
     /// The visible region in world coordinates.
     fn view_bounds(&self) -> Rect {
         let z = self.camera.zoom;
@@ -557,7 +706,8 @@ impl State {
             previous,
         };
         self.damage_action(&action);
-        self.undo.push(action);
+        self.mark_page_changed(page);
+        self.push_undo(action);
         self.redo.clear();
         true
     }
@@ -886,6 +1036,20 @@ impl Canvas {
                 if let Some(area) = area_w.upgrade() {
                     area.grab_focus();
                     if source == Some(gdk::InputSource::Touchscreen) {
+                        let pans = state.borrow().touch_pan;
+                        if pans {
+                            // A finger scrolls the page instead of drawing, so
+                            // resting a hand on the screen cannot leave ink.
+                            let mut s = state.borrow_mut();
+                            s.interaction = Interaction::Pan {
+                                start: (x, y),
+                                camera: s.camera,
+                            };
+                            s.cursor = None;
+                            drop(s);
+                            area.queue_draw();
+                            return;
+                        }
                         // Let GestureZoom own touch sequences. Denying the drag
                         // here may synchronously emit drag-end, so the canvas
                         // state must not be borrowed yet.
@@ -1228,6 +1392,7 @@ impl Canvas {
             s.layout = note.as_ref().map(|n| n.layout()).unwrap_or_default();
             s.note = note;
             s.pdf = pdf;
+            s.mark_all_changed();
             s.undo.clear();
             s.redo.clear();
             s.clear_selection();
@@ -1243,6 +1408,8 @@ impl Canvas {
             s.damage = None;
             s.pdf_pages.clear();
             s.pdf_scale = 0.0;
+            s.pdf_pending.clear();
+            s.pdf_generation = s.pdf_generation.wrapping_add(1);
             s.cache_dirty = true;
             s.needs_fit = true;
             s.fit_camera();
@@ -1269,6 +1436,34 @@ impl Canvas {
         self.state.borrow().note.is_some()
     }
 
+    /// Id of the open note, without cloning the note itself.
+    pub fn note_id(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .note
+            .as_ref()
+            .map(|note| note.id.clone())
+    }
+
+    /// Write the open note through `save`, touching only the pages whose ink
+    /// changed since the last successful save. `None` when no note is open.
+    pub fn save_note<F>(&self, save: F) -> Option<Result<(), String>>
+    where
+        F: FnOnce(&Note, &[usize]) -> Result<(), String>,
+    {
+        let mut s = self.state.borrow_mut();
+        let note = s.note.as_ref()?;
+        let pages: Vec<usize> = match s.changed_pages() {
+            Some(list) => list,
+            None => (0..note.pages.len()).collect(),
+        };
+        let result = save(note, &pages);
+        if result.is_ok() {
+            s.mark_saved();
+        }
+        Some(result)
+    }
+
     pub fn set_title(&self, title: &str) {
         let mut s = self.state.borrow_mut();
         if let Some(note) = &mut s.note {
@@ -1289,7 +1484,7 @@ impl Canvas {
             note.touch();
             let index = note.pages.len() - 1;
             s.layout = note.layout();
-            s.undo.push(Action::AddPage { index });
+            s.push_undo(Action::AddPage { index });
             s.redo.clear();
             s.cache_dirty = true;
             s.go_to_page(index);
@@ -1303,6 +1498,227 @@ impl Canvas {
         Some(index)
     }
 
+    /// Jump to a page by index, used by the page list.
+    pub fn goto_page(&self, index: usize) {
+        {
+            let mut s = self.state.borrow_mut();
+            if index >= s.layout.len() {
+                return;
+            }
+            s.go_to_page(index);
+        }
+        self.area.queue_draw();
+        emit_view(&self.state);
+    }
+
+    /// Put a blank page next to the one on screen.
+    pub fn insert_page(&self, before: bool) -> Option<usize> {
+        let index = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return None;
+            }
+            let current = s.current_page();
+            let at = if before { current } else { current + 1 };
+            let Some(note) = &mut s.note else {
+                return None;
+            };
+            let (pattern, size) = note
+                .pages
+                .get(current)
+                .map(|page| (page.pattern, note.page_size(current)))
+                .unwrap_or((PaperPattern::Blank, (PAGE_WIDTH, PAGE_WIDTH * A4_RATIO)));
+            let page = Page {
+                strokes: Vec::new(),
+                pattern,
+            };
+            let size = [size.0, size.1];
+            note.insert_page(at, page.clone(), size);
+            s.layout = note.layout();
+            s.push_undo(Action::PageInsert {
+                index: at,
+                page,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(at);
+            at
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        Some(index)
+    }
+
+    /// Copy the page on screen, with fresh stroke ids so the copy can be
+    /// selected and erased on its own.
+    pub fn duplicate_page(&self) -> Option<usize> {
+        let index = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return None;
+            }
+            let current = s.current_page();
+            let at = current + 1;
+            let Some(note) = &mut s.note else {
+                return None;
+            };
+            let source = note.pages.get(current)?;
+            let mut copy = source.clone();
+            for stroke in &mut copy.strokes {
+                stroke.id = next_stroke_id();
+            }
+            let size = note.page_size(current);
+            let size = [size.0, size.1];
+            let source_top = note.page_tops().get(current).copied().unwrap_or(0.0);
+            note.insert_page(at, copy.clone(), size);
+            // The copy sits on its own sheet, so its ink moves with it.
+            let copy_top = note.page_tops().get(at).copied().unwrap_or(source_top);
+            note.shift_page_ink(at, copy_top - source_top);
+            let copy = note.pages[at].clone();
+            s.layout = note.layout();
+            s.push_undo(Action::PageInsert {
+                index: at,
+                page: copy,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(at);
+            at
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        Some(index)
+    }
+
+    /// Remove the page on screen. The last page of a note cannot be removed.
+    pub fn delete_page(&self) -> bool {
+        {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page();
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            let Some((page, size)) = note.remove_page(current) else {
+                return false;
+            };
+            s.layout = note.layout();
+            s.push_undo(Action::PageRemove {
+                index: current,
+                page,
+                size,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            let next = current.min(s.layout.len().saturating_sub(1));
+            s.go_to_page(next);
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        true
+    }
+
+    /// Shift the page on screen up or down in the note.
+    pub fn move_page(&self, delta: isize) -> bool {
+        let moved = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page() as isize;
+            let to = current + delta;
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            if to < 0 || to as usize >= note.pages.len() {
+                return false;
+            }
+            let (from, to) = (current as usize, to as usize);
+            if !note.move_page(from, to) {
+                return false;
+            }
+            s.layout = note.layout();
+            s.push_undo(Action::PageMove { from, to });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            s.go_to_page(to);
+            true
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        moved
+    }
+
+    /// Change the paper of the page on screen, keeping the old one for undo.
+    pub fn set_page_paper(&self, pattern: PaperPattern, size: PaperSize) -> bool {
+        let changed = {
+            let mut s = self.state.borrow_mut();
+            if s.note.as_ref().map(|n| n.kind) != Some(NoteKind::Paged) {
+                return false;
+            }
+            let current = s.current_page();
+            let Some(note) = &mut s.note else {
+                return false;
+            };
+            let Some(pattern_before) = note.pages.get(current).map(|page| page.pattern) else {
+                return false;
+            };
+            let (w, h) = note.page_size(current);
+            let previous = (pattern_before, [w, h]);
+            let world = size.world();
+            if pattern_before == pattern && (h - world[1]).abs() < 0.5 {
+                return false;
+            }
+            note.pages[current].pattern = pattern;
+            note.set_page_size(current, world);
+            s.layout = note.layout();
+            s.push_undo(Action::PagePaper {
+                index: current,
+                pattern,
+                size: world,
+                previous,
+            });
+            s.redo.clear();
+            s.mark_all_changed();
+            s.invalidate_ink();
+            true
+        };
+        self.area.queue_draw();
+        emit_view(&self.state);
+        notify_changed(&self.state);
+        changed
+    }
+
+    /// The paper of the page on screen, for showing the current choice.
+    pub fn page_paper(&self) -> Option<(usize, PaperPattern, PaperSize, usize)> {
+        let s = self.state.borrow();
+        let note = s.note.as_ref()?;
+        if note.kind != NoteKind::Paged {
+            return None;
+        }
+        let index = s.current_page();
+        let page = note.pages.get(index)?;
+        let size = note.page_size(index);
+        Some((
+            index,
+            page.pattern,
+            PaperSize::nearest([size.0, size.1]),
+            note.pages.len(),
+        ))
+    }
+
     pub fn undo(&self) -> bool {
         let changed = {
             let mut s = self.state.borrow_mut();
@@ -1314,6 +1730,7 @@ impl Canvas {
             if ok {
                 s.bounds_dirty.set(true);
                 s.damage_action(&action);
+                s.mark_action_changed(&action);
                 s.redo.push(action);
                 if let Some(note) = &mut s.note {
                     note.touch();
@@ -1342,7 +1759,8 @@ impl Canvas {
             if ok {
                 s.bounds_dirty.set(true);
                 s.damage_action(&action);
-                s.undo.push(action);
+                s.mark_action_changed(&action);
+                s.push_undo(action);
                 if let Some(note) = &mut s.note {
                     note.touch();
                 }
@@ -1357,6 +1775,26 @@ impl Canvas {
             notify_changed(&self.state);
         }
         changed
+    }
+
+    /// Whether one-finger touch pans the note instead of drawing.
+    pub fn set_touch_pan(&self, on: bool) {
+        self.state.borrow_mut().touch_pan = on;
+    }
+
+    /// The camera and zoom the note is viewed with, for remembering the spot.
+    pub fn view_camera(&self) -> (f64, f64, f64) {
+        let s = self.state.borrow();
+        (s.camera.tx, s.camera.ty, s.camera.zoom)
+    }
+
+    /// Put the camera back where it was, without re-fitting the note.
+    pub fn set_view_camera(&self, tx: f64, ty: f64, zoom: f64) {
+        let mut s = self.state.borrow_mut();
+        s.camera = Camera { tx, ty, zoom };
+        s.needs_fit = false;
+        s.damage = None;
+        s.cache_dirty = true;
     }
 
     pub fn set_tool(&self, tool: Tool) {
@@ -1489,7 +1927,8 @@ impl Canvas {
                 page_data.strokes.push(stroke);
             }
             note.touch();
-            s.undo.push(Action::AddStrokes { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStrokes { page, items });
             s.redo.clear();
             s.selection = ids;
             s.selection_page = Some(page);
@@ -1528,7 +1967,8 @@ impl Canvas {
             }
             page_data.strokes.retain(|stroke| !ids.contains(&stroke.id));
             note.touch();
-            s.undo.push(Action::Erase { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::Erase { page, items });
             s.redo.clear();
             s.clear_selection();
             s.invalidate_ink();
@@ -1586,6 +2026,20 @@ impl Canvas {
 
     pub fn set_shape_kind(&self, kind: ShapeKind) {
         self.state.borrow_mut().shape_kind = kind;
+    }
+
+    pub fn set_shape_filled(&self, on: bool) {
+        self.state.borrow_mut().shape_filled = on;
+    }
+
+    /// Make the eraser leave pen ink alone and only take highlighter marks.
+    pub fn set_eraser_marker_only(&self, on: bool) {
+        let mut s = self.state.borrow_mut();
+        s.eraser_marker_only = on;
+    }
+
+    pub fn set_shift_down(&self, down: bool) {
+        self.state.borrow_mut().shift_down = down;
     }
 
     pub fn set_space_down(&self, down: bool) {
@@ -1780,7 +2234,13 @@ impl State {
                     }
                 }
             }
-            Action::AddPage { .. } => {
+            Action::AddPage { .. }
+            | Action::PageInsert { .. }
+            | Action::PageRemove { .. }
+            | Action::PageMove { .. }
+            | Action::PagePaper { .. } => {
+                // Whole-sheet changes move the layout, so the frame is rebuilt
+                // instead of patching a region.
                 self.invalidate_ink();
                 return;
             }
@@ -1851,6 +2311,51 @@ impl State {
                     note.pages.pop();
                     note.page_sizes.pop();
                 }
+                true
+            }
+            Action::PageInsert { index, page, size } => {
+                if forward {
+                    note.insert_page(*index, page.clone(), *size);
+                } else if note.pages.get(*index).map(|p| p.strokes.is_empty()) == Some(true) {
+                    note.pages.remove(*index);
+                    if *index < note.page_sizes.len() {
+                        note.page_sizes.remove(*index);
+                    }
+                } else {
+                    return false;
+                }
+                true
+            }
+            Action::PageRemove { index, page, size } => {
+                if forward {
+                    if note.remove_page(*index).is_none() {
+                        return false;
+                    }
+                } else {
+                    note.insert_page(*index, page.clone(), *size);
+                }
+                true
+            }
+            Action::PageMove { from, to } => {
+                let (from, to) = if forward { (*from, *to) } else { (*to, *from) };
+                note.move_page(from, to)
+            }
+            Action::PagePaper {
+                index,
+                pattern,
+                size,
+                previous,
+            } => {
+                let (pattern, size) = if forward {
+                    (*pattern, *size)
+                } else {
+                    *previous
+                };
+                let Some(page) = note.pages.get_mut(*index) else {
+                    return false;
+                };
+                page.pattern = pattern;
+                note.set_page_size(*index, size);
                 true
             }
             Action::AddStrokes { page, items } => {
@@ -2053,6 +2558,7 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
                     p: pressure,
                 }],
                 shape: None,
+                filled: false,
             };
             s.interaction = Interaction::Stroke { page, stroke };
         }
@@ -2137,9 +2643,9 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
                     }
                     s.interaction = Interaction::Select {
                         page,
-                        start: (wx, wy),
                         current: (wx, wy),
                         additive,
+                        path: vec![(wx, wy)],
                     };
                 }
             }
@@ -2181,9 +2687,9 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 &s.bounds_cache,
                 &s.bounds_dirty,
                 page,
-                wx,
-                wy,
+                (wx, wy),
                 radius,
+                s.eraser_marker_only,
             );
             for index in new_hits {
                 if !hit.contains(&index) {
@@ -2191,16 +2697,35 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 }
             }
         }
-        Interaction::Select { current, .. } => {
+        Interaction::Select { current, path, .. } => {
             *current = (wx, wy);
+            // Only keep points that add shape to the lasso, so a slow drag does
+            // not fill it with thousands of near-identical vertices.
+            let coarse = 2.0 / s.camera.zoom;
+            let far = path
+                .last()
+                .map(|last| (wx - last.0).hypot(wy - last.1) > coarse)
+                .unwrap_or(true);
+            if far {
+                path.push((wx, wy));
+            }
         }
-        Interaction::Shape { page, current, .. } => {
+        Interaction::Shape {
+            page,
+            start,
+            current,
+        } => {
             let Some(note) = &s.note else {
                 return;
             };
             // The preview lives in the overlay, so the cached scene stays valid
             // and the whole canvas does not have to be redrawn per motion event.
-            *current = note.clamp_to_page(&s.layout, *page, wx, wy);
+            let (cx, cy) = note.clamp_to_page(&s.layout, *page, wx, wy);
+            *current = if s.shift_down {
+                snap_shape_point(s.shape_kind, *start, (cx, cy))
+            } else {
+                (cx, cy)
+            };
         }
         Interaction::MoveSelection {
             page,
@@ -2210,6 +2735,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             ids: _,
             originals,
         } => {
+            let page_index = *page;
             let mut dx = wx - start.0;
             let mut dy = wy - start.1;
             let threshold = 2.5 / s.camera.zoom;
@@ -2217,7 +2743,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 return;
             }
             *moved = true;
-            if let Some(rect) = s.layout.get(*page).copied() {
+            if let Some(rect) = s.layout.get(page_index).copied() {
                 if let Some(bounds) = originals
                     .iter()
                     .filter_map(|(_, stroke)| stroke_bounds(stroke))
@@ -2229,7 +2755,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
             *delta = (dx, dy);
             let zoom = s.camera.zoom;
             if let Some(note) = &mut s.note {
-                if let Some(page_data) = note.pages.get_mut(*page) {
+                if let Some(page_data) = note.pages.get_mut(page_index) {
                     let mut moved = Vec::with_capacity(originals.len());
                     // Both the position the stroke has in the cache and the one
                     // it is about to take have to be repainted. Only damaging
@@ -2264,6 +2790,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     for rect in damage {
                         s.damage_world(rect);
                     }
+                    s.mark_page_changed(page_index);
                     s.bounds_dirty.set(true);
                 }
             } else {
@@ -2301,7 +2828,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             page_data.strokes.push(stroke.clone());
             note.touch();
             let added = stroke.clone();
-            s.undo.push(Action::AddStroke {
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
@@ -2360,7 +2888,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                 }
             }
             s.bounds_dirty.set(true);
-            s.undo.push(Action::Erase { page, items });
+            s.mark_page_changed(page);
+            s.push_undo(Action::Erase { page, items });
             s.redo.clear();
             match damage {
                 Some(d) => s.damage_world(d),
@@ -2398,6 +2927,7 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     },
                 ],
                 shape: Some(s.shape_kind),
+                filled: s.shape_filled,
             };
             let Some(note) = &mut s.note else {
                 return false;
@@ -2409,7 +2939,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             page_data.strokes.push(stroke.clone());
             note.touch();
             let added = stroke.clone();
-            s.undo.push(Action::AddStroke {
+            s.mark_page_changed(page);
+            s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
@@ -2421,12 +2952,13 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
         }
         Interaction::Select {
             page,
-            start,
-            current,
             additive,
+            path,
+            ..
         } => {
-            let rect = rect_from_points(start, current);
+            let path = path.clone();
             let threshold = 3.0 / s.camera.zoom;
+            let rect = lasso_bounds(&path);
             if rect.w >= threshold || rect.h >= threshold {
                 let ids: Vec<u64> = {
                     let Some(note) = &s.note else {
@@ -2438,7 +2970,7 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     page_data
                         .strokes
                         .iter()
-                        .filter(|stroke| stroke_intersects_rect(stroke, rect))
+                        .filter(|stroke| lasso_hits(stroke, &path))
                         .map(|stroke| stroke.id)
                         .collect()
                 };
@@ -2472,7 +3004,8 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             if let Some(note) = &mut s.note {
                 note.touch();
             }
-            s.undo.push(Action::MoveStrokes {
+            s.mark_page_changed(page);
+            s.push_undo(Action::MoveStrokes {
                 page,
                 ids,
                 dx: delta.0,
@@ -2497,9 +3030,9 @@ fn erase_hits_cached(
     cache: &RefCell<HashMap<u64, Option<Rect>>>,
     dirty: &Cell<bool>,
     page: usize,
-    x: f64,
-    y: f64,
+    at: (f64, f64),
     radius: f64,
+    marker_only: bool,
 ) -> Vec<usize> {
     let Some(strokes) = note.and_then(|n| n.pages.get(page)) else {
         return Vec::new();
@@ -2510,8 +3043,11 @@ fn erase_hits_cached(
     }
     let mut hits = Vec::new();
     for (index, stroke) in strokes.strokes.iter().enumerate() {
+        if marker_only && stroke.tool != StrokeTool::Highlighter {
+            continue;
+        }
         let bounds = bounds_cached(cache, stroke);
-        if stroke_hit_with_bounds(stroke, bounds, x, y, radius + stroke.width * 0.5) {
+        if stroke_hit_with_bounds(stroke, bounds, at.0, at.1, radius + stroke.width * 0.5) {
             hits.push(index);
         }
     }
@@ -2587,15 +3123,6 @@ fn segment_dist2(x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) -> f64 {
     let px = x1 + t * dx;
     let py = y1 + t * dy;
     (x - px).powi(2) + (y - py).powi(2)
-}
-
-fn rect_from_points(a: (f64, f64), b: (f64, f64)) -> Rect {
-    Rect {
-        x: a.0.min(b.0),
-        y: a.1.min(b.1),
-        w: (a.0 - b.0).abs(),
-        h: (a.1 - b.1).abs(),
-    }
 }
 
 fn stroke_bounds(stroke: &Stroke) -> Option<Rect> {
@@ -2822,6 +3349,7 @@ fn clamp_translation(bounds: Rect, target: Rect, dx: f64, dy: f64) -> (f64, f64)
 #[allow(unused_must_use)]
 fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i32, h: i32) {
     let mut pending_view = false;
+    let watch_pdf;
     {
         let mut s = state.borrow_mut();
         if s.width != w || s.height != h {
@@ -2892,10 +3420,122 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             s.draw_scene(ctx, w as f64, h as f64, sf as f64);
         }
         s.draw_overlay(ctx);
+        // A page still being rendered will need a repaint once it lands, so
+        // watch for it unless a watch is already running.
+        watch_pdf = !s.pdf_pending.is_empty() && !s.pdf_polling;
+        if watch_pdf {
+            s.pdf_polling = true;
+        }
     }
     if pending_view {
         emit_view(state);
     }
+    if watch_pdf {
+        watch_rendered_pages(area, state);
+    }
+}
+
+/// Collect PDF pages from the render thread until none are outstanding. Each
+/// page that arrives marks the frame dirty, so the blank paper it was showing
+/// fills in without waiting for the next input event.
+fn watch_rendered_pages(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+    let weak = Rc::downgrade(state);
+    let area = area.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let mut arrived = false;
+        while let Some(done) = pdf::next_rendered() {
+            let mut s = state.borrow_mut();
+            if done.generation != s.pdf_generation {
+                // Rendered for a zoom or note that has already been replaced.
+                continue;
+            }
+            s.pdf_pending.remove(&(done.generation, done.index));
+            if let Some(page) = done.page {
+                s.pdf_pages.insert(
+                    done.index,
+                    CachedPdf {
+                        surface: page.into_inner(),
+                    },
+                );
+                s.cache_dirty = true;
+                arrived = true;
+            }
+        }
+        let idle = {
+            let mut s = state.borrow_mut();
+            s.pdf_polling = !s.pdf_pending.is_empty();
+            s.pdf_pending.is_empty()
+        };
+        if arrived {
+            if let Some(area) = area.upgrade() {
+                area.queue_draw();
+            }
+        }
+        if idle {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// Space between the printed lines of a ruled, grid or dotted sheet.
+const PAPER_LINE_SPACING: f64 = 44.0;
+
+/// Draw a page's printed paper: the ruled lines, squares or dots that sit
+/// under the ink. `rect` is the sheet in world coordinates.
+pub fn draw_paper_pattern(ctx: &Context, rect: Rect, pattern: PaperPattern) {
+    // A soft grey that reads as printed paper on white without competing with
+    // the ink, and stays visible when the sheet is exported on white.
+    ctx.set_source_rgba(0.62, 0.66, 0.74, 0.55);
+    ctx.set_line_width(1.4);
+    let spacing = PAPER_LINE_SPACING;
+    // Start a little below the top edge so the first line is not on the border.
+    let first = spacing * 0.9;
+    match pattern {
+        PaperPattern::Blank => {}
+        PaperPattern::Ruled => {
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                ctx.move_to(rect.x + 2.0, y);
+                ctx.line_to(rect.x + rect.w - 2.0, y);
+                y += spacing;
+            }
+        }
+        PaperPattern::Grid => {
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                ctx.move_to(rect.x + 2.0, y);
+                ctx.line_to(rect.x + rect.w - 2.0, y);
+                y += spacing;
+            }
+            let mut x = rect.x + spacing;
+            while x < rect.x + rect.w - 2.0 {
+                ctx.move_to(x, rect.y + 2.0);
+                ctx.line_to(x, rect.y + rect.h - 2.0);
+                x += spacing;
+            }
+        }
+        PaperPattern::Dots => {
+            let radius = 1.7;
+            let mut y = rect.y + first;
+            while y < rect.y + rect.h - 2.0 {
+                let mut x = rect.x + spacing;
+                while x < rect.x + rect.w - 2.0 {
+                    ctx.move_to(x + radius, y);
+                    ctx.arc(x, y, radius, 0.0, TAU);
+                    x += spacing;
+                }
+                y += spacing;
+            }
+            let _ = ctx.fill();
+            return;
+        }
+    }
+    let _ = ctx.stroke();
 }
 
 /// Whether the app is in dark mode. Rendering is also exercised by tests,
@@ -3238,7 +3878,21 @@ impl State {
         rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
         let _ = ctx.fill();
 
-        if self.note.as_ref().map(|n| n.kind) == Some(NoteKind::Pdf) {
+        let kind = self.note.as_ref().map(|n| n.kind);
+        if kind == Some(NoteKind::Paged) {
+            if let Some(page) = self.note.as_ref().and_then(|n| n.pages.get(index)) {
+                if page.pattern != PaperPattern::Blank {
+                    ctx.save();
+                    rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
+                    ctx.clip();
+                    ctx.new_path();
+                    draw_paper_pattern(ctx, rect, page.pattern);
+                    ctx.restore();
+                }
+            }
+        }
+
+        if kind == Some(NoteKind::Pdf) {
             if let Some(page) = self.pdf_pages.get(&index) {
                 let sw = page.surface.width() as f64;
                 let sh = page.surface.height() as f64;
@@ -3312,13 +3966,14 @@ impl State {
         if self.note.as_ref().map(|n| n.kind) != Some(NoteKind::Pdf) {
             return;
         }
-        let Some(pdf) = &self.pdf else {
+        let Some(path) = self.pdf.as_ref().map(|pdf| pdf.path().to_path_buf()) else {
             return;
         };
-        let target = (self.camera.zoom * sf).clamp(0.45, 2.5);
-        if self.pdf_scale <= 0.0 || target > self.pdf_scale * 1.25 || target < self.pdf_scale * 0.42
-        {
+        let target = pdf_scale_for(self.camera.zoom * sf);
+        if self.pdf_scale <= 0.0 || (target - self.pdf_scale).abs() > 1e-9 {
             self.pdf_pages.clear();
+            self.pdf_pending.clear();
+            self.pdf_generation = self.pdf_generation.wrapping_add(1);
             self.pdf_scale = target;
         }
         let z = self.camera.zoom;
@@ -3335,14 +3990,30 @@ impl State {
             .filter(|(_, r)| r.intersects(x0, y0, x1 - x0, y1 - y0))
             .map(|(i, _)| i)
             .collect();
+        let (Some(&first), Some(&last)) = (visible.first(), visible.last()) else {
+            return;
+        };
+
+        let (lo, hi) = pdf_keep_window(first, last, self.layout.len());
+        self.pdf_pages.retain(|index, _| (lo..=hi).contains(index));
+        self.pdf_pending
+            .retain(|(_, index)| (lo..=hi).contains(index));
+
         for &index in &visible {
-            if !self.pdf_pages.contains_key(&index) {
-                if let Some(surface) = pdf.render(index, PAGE_WIDTH * target) {
-                    self.pdf_pages.insert(index, CachedPdf { surface });
-                }
+            if self.pdf_pages.contains_key(&index) || self.pdf_pending.len() >= PDF_MAX_PENDING {
+                continue;
             }
+            let key = (self.pdf_generation, index);
+            if !self.pdf_pending.insert(key) {
+                continue;
+            }
+            pdf::request_render(pdf::RenderJob {
+                path: path.clone(),
+                index,
+                generation: self.pdf_generation,
+                width_px: PAGE_WIDTH * target,
+            });
         }
-        self.pdf_pages.retain(|i, _| visible.contains(i));
     }
 
     fn ensure_path(&mut self, page: usize, index: usize) -> Option<&CachedPath> {
@@ -3374,9 +4045,9 @@ impl State {
             &self.bounds_cache,
             &self.bounds_dirty,
             page,
-            x,
-            y,
+            (x, y),
             radius,
+            self.eraser_marker_only,
         )
     }
 
@@ -3490,6 +4161,7 @@ impl State {
                         },
                     ],
                     shape: Some(self.shape_kind),
+                    filled: self.shape_filled,
                 };
                 Some((*page, LiveItem::Stroke(stroke)))
             }
@@ -3650,21 +4322,18 @@ impl State {
             ctx.set_dash(&[], 0.0);
         }
 
-        if let Interaction::Select { start, current, .. } = &self.interaction {
-            let rect = rect_from_points(*start, *current);
-            let sx = rect.x * zoom + tx;
-            let sy = rect.y * zoom + ty;
-            let sw = rect.w * zoom;
-            let sh = rect.h * zoom;
-            ctx.set_source_rgba(0.20, 0.48, 0.95, 0.09);
-            ctx.rectangle(sx, sy, sw, sh);
-            let _ = ctx.fill();
-            ctx.set_source_rgba(0.20, 0.48, 0.95, 0.9);
-            ctx.set_line_width(1.2);
-            ctx.set_dash(&[5.0, 4.0], 0.0);
-            ctx.rectangle(sx, sy, sw, sh);
-            let _ = ctx.stroke();
-            ctx.set_dash(&[], 0.0);
+        if let Interaction::Select { path, .. } = &self.interaction {
+            if path.len() > 1 {
+                ctx.set_source_rgba(0.20, 0.48, 0.95, 0.09);
+                append_lasso_path(ctx, path, zoom, tx, ty);
+                let _ = ctx.fill();
+                ctx.set_source_rgba(0.20, 0.48, 0.95, 0.9);
+                ctx.set_line_width(1.2);
+                ctx.set_dash(&[5.0, 4.0], 0.0);
+                append_lasso_path(ctx, path, zoom, tx, ty);
+                let _ = ctx.stroke();
+                ctx.set_dash(&[], 0.0);
+            }
         }
 
         // Cursor.
@@ -3728,6 +4397,23 @@ fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: boo
     ctx.set_line_join(cairo::LineJoin::Round);
 }
 
+/// Paint the inside of a filled shape with a wash of its own colour, leaving
+/// the outline to be drawn on top by the caller.
+fn fill_shape_wash(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool) -> bool {
+    if stroke.shape.is_none() || !stroke.filled {
+        return false;
+    }
+    let (r, g, b) = hex_to_cairo(&stroke.color);
+    let (r, g, b) = if dark_canvas {
+        ink_on_dark_canvas(r, g, b)
+    } else {
+        (r, g, b)
+    };
+    ctx.set_source_rgba(r, g, b, 0.22 * alpha);
+    let _ = ctx.fill_preserve();
+    true
+}
+
 /// Paint a built path. A pressure-varying stroke stores its filled outline, so
 /// it is filled rather than stroked.
 fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_canvas: bool) {
@@ -3736,9 +4422,15 @@ fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_ca
     ctx.append_path(path);
     if pressure_varies(stroke) {
         let _ = ctx.fill();
-    } else {
-        let _ = ctx.stroke();
+        return;
     }
+    if fill_shape_wash(ctx, stroke, alpha, dark_canvas) {
+        // The wash kept the path, so the stroke draws its outline over it.
+        let _ = ctx.stroke_preserve();
+        ctx.new_path();
+        return;
+    }
+    let _ = ctx.stroke();
 }
 
 /// Draw a stroke directly in the context's current user space. Used by the PDF
@@ -3750,9 +4442,14 @@ pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
     build_stroke_path(ctx, stroke);
     if pressure_varies(stroke) {
         let _ = ctx.fill();
-    } else {
-        let _ = ctx.stroke();
+        return;
     }
+    if fill_shape_wash(ctx, stroke, alpha, false) {
+        let _ = ctx.stroke_preserve();
+        ctx.new_path();
+        return;
+    }
+    let _ = ctx.stroke();
 }
 
 /// Hit test against a stroke, using an already-computed bounding box.
@@ -3791,6 +4488,34 @@ fn rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     ctx.arc(x + r, y + h - r, r, PI * 0.5, PI);
     ctx.arc(x + r, y + r, r, PI, PI * 1.5);
     ctx.close_path();
+}
+
+/// Snap the end of a shape gesture while Shift is held: lines land on
+/// horizontals, verticals and 45 degree diagonals, and boxes become squares or
+/// circles so a rectangle or an ellipse comes out regular.
+fn snap_shape_point(kind: ShapeKind, start: (f64, f64), current: (f64, f64)) -> (f64, f64) {
+    let dx = current.0 - start.0;
+    let dy = current.1 - start.1;
+    match kind {
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let length = dx.hypot(dy);
+            if length < 1e-6 {
+                return current;
+            }
+            let step = PI / 4.0;
+            let angle = (dy.atan2(dx) / step).round() * step;
+            (
+                start.0 + length * angle.cos(),
+                start.1 + length * angle.sin(),
+            )
+        }
+        _ => {
+            let side = dx.abs().max(dy.abs());
+            let sign_x = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sign_y = if dy < 0.0 { -1.0 } else { 1.0 };
+            (start.0 + side * sign_x, start.1 + side * sign_y)
+        }
+    }
 }
 
 /// Normalized bounding box of a shape gesture: (left, top, right, bottom).
@@ -3837,7 +4562,109 @@ fn append_shape_path(ctx: &Context, kind: ShapeKind, points: &[Point]) {
             ctx.line_to(x0, y1);
             ctx.close_path();
         }
+        ShapeKind::Arrow => {
+            // A shaft from the start point to the end point, with a head whose
+            // size follows the shaft so short arrows keep a readable tip.
+            let a = points[0];
+            let b = points.get(1).copied().unwrap_or(a);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = (dx * dx + dy * dy).sqrt();
+            if length < 1e-6 {
+                return;
+            }
+            let (ux, uy) = (dx / length, dy / length);
+            let head = (length * 0.28).clamp(6.0, 46.0);
+            let half = head * 0.42;
+            ctx.move_to(a.x, a.y);
+            ctx.line_to(b.x - ux * head * 0.85, b.y - uy * head * 0.85);
+            // Head: two barbs off the tip.
+            ctx.move_to(b.x - ux * head - uy * half, b.y - uy * head + ux * half);
+            ctx.line_to(b.x, b.y);
+            ctx.line_to(b.x - ux * head + uy * half, b.y - uy * head - ux * half);
+        }
     }
+}
+
+/// Trace a lasso in screen space, closed back to where it started.
+fn append_lasso_path(ctx: &Context, path: &[(f64, f64)], zoom: f64, tx: f64, ty: f64) {
+    let Some(first) = path.first() else {
+        return;
+    };
+    ctx.move_to(first.0 * zoom + tx, first.1 * zoom + ty);
+    for point in &path[1..] {
+        ctx.line_to(point.0 * zoom + tx, point.1 * zoom + ty);
+    }
+    ctx.close_path();
+}
+
+/// Bounding box of a lasso, in world coordinates.
+fn lasso_bounds(path: &[(f64, f64)]) -> Rect {
+    let mut rect = Rect {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+        w: 0.0,
+        h: 0.0,
+    };
+    let mut right = f64::NEG_INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for (x, y) in path {
+        rect.x = rect.x.min(*x);
+        rect.y = rect.y.min(*y);
+        right = right.max(*x);
+        bottom = bottom.max(*y);
+    }
+    if !rect.x.is_finite() || !rect.y.is_finite() {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        };
+    }
+    rect.w = (right - rect.x).max(0.0);
+    rect.h = (bottom - rect.y).max(0.0);
+    rect
+}
+
+/// Whether the lasso takes a stroke. A drag too short to have drawn a loop
+/// still selects everything inside the box it covered, so a quick flick keeps
+/// behaving like a marquee.
+fn lasso_hits(stroke: &Stroke, path: &[(f64, f64)]) -> bool {
+    if path.len() < 3 {
+        return stroke_intersects_rect(stroke, lasso_bounds(path));
+    }
+    stroke_touches_lasso(stroke, path)
+}
+
+/// Whether a stroke has any of its points inside the lasso.
+fn stroke_touches_lasso(stroke: &Stroke, path: &[(f64, f64)]) -> bool {
+    if path.len() < 3 {
+        return false;
+    }
+    if let Some(bounds) = stroke_bounds(stroke) {
+        if !lasso_bounds(path).intersects(bounds.x, bounds.y, bounds.w, bounds.h) {
+            return false;
+        }
+    }
+    stroke
+        .points
+        .iter()
+        .any(|point| point_in_polygon(point.x, point.y, path))
+}
+
+/// Even-odd ray cast: whether `(x, y)` falls inside a closed polygon.
+fn point_in_polygon(x: f64, y: f64, polygon: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut previous = polygon.len() - 1;
+    for current in 0..polygon.len() {
+        let (xi, yi) = polygon[current];
+        let (xj, yj) = polygon[previous];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
 }
 
 /// Outline of a shape as a closed polyline, used for hit testing.
@@ -3868,6 +4695,11 @@ fn shape_polygon(kind: ShapeKind, points: &[Point]) -> Vec<(f64, f64)> {
         ShapeKind::Triangle => {
             let cx = (x0 + x1) * 0.5;
             vec![(cx, y0), (x1, y1), (x0, y1), (cx, y0)]
+        }
+        ShapeKind::Arrow => {
+            let a = points[0];
+            let b = points.get(1).copied().unwrap_or(a);
+            vec![(a.x, a.y), (b.x, b.y)]
         }
     }
 }
@@ -3901,6 +4733,8 @@ fn shape_contains(kind: ShapeKind, points: &[Point], x: f64, y: f64) -> bool {
             nx * nx + ny * ny <= 1.0
         }
         ShapeKind::Triangle => polygon_contains(&shape_polygon(kind, points), x, y),
+        // The arrow is a line for the purposes of tapping it.
+        ShapeKind::Arrow => false,
     }
 }
 
@@ -4209,6 +5043,31 @@ fn smooth_points(points: &[Point]) -> Vec<Point> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pdf_pages_either_side_of_the_visible_ones_stay_cached() {
+        // A single visible page keeps its neighbours, so paging back and forth
+        // does not re-render.
+        assert_eq!(pdf_keep_window(4, 4, 20), (2, 6));
+        // At either end the window clamps instead of wrapping.
+        assert_eq!(pdf_keep_window(0, 0, 20), (0, 2));
+        assert_eq!(pdf_keep_window(19, 19, 20), (17, 19));
+        // A window wider than the cap shrinks to the pages that are on screen.
+        assert_eq!(pdf_keep_window(5, 15, 40), (5, 15));
+        // The whole document fits when it is small enough.
+        assert_eq!(pdf_keep_window(1, 2, 4), (0, 3));
+    }
+
+    #[test]
+    fn pdf_scale_snaps_to_the_sharpest_step_that_covers_the_zoom() {
+        assert_eq!(pdf_scale_for(0.9), 1.0);
+        assert_eq!(pdf_scale_for(1.0), 1.0);
+        assert_eq!(pdf_scale_for(1.01), 1.4);
+        // Beyond the ladder the pages still render at the top step rather than
+        // shrinking back, which keeps text readable when zoomed far in.
+        assert_eq!(pdf_scale_for(6.0), 4.0);
+        assert_eq!(pdf_scale_for(0.1), 0.5);
+    }
+
     fn state_with_stroke() -> State {
         let mut state = State::new();
         let mut note = Note::new(NoteKind::Infinite, "test");
@@ -4230,11 +5089,268 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.layout = note.layout();
         state.note = Some(note);
         state.tool = Tool::Select;
         state
+    }
+
+    fn paged_state(pages: usize) -> State {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "test");
+        while note.pages.len() < pages {
+            note.add_page();
+        }
+        state.layout = note.layout();
+        state.note = Some(note);
+        state
+    }
+
+    fn ink_at(x: f64, y: f64) -> Stroke {
+        Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 4.0,
+            points: vec![Point { x, y, p: 0.5 }],
+            shape: None,
+            filled: false,
+        }
+    }
+
+    #[test]
+    fn ink_stays_on_its_sheet_when_pages_move_around_it() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.add_page();
+        note.add_page();
+        // A dot 10 units below the top of the third sheet.
+        let top = note.page_tops()[2];
+        note.pages[2].strokes.push(ink_at(40.0, top + 10.0));
+
+        // A page inserted above pushes the sheet down, and its ink with it.
+        note.insert_page(0, Page::default(), PaperSize::A4Portrait.world());
+        let top = note.page_tops()[3];
+        assert_eq!(note.pages[3].strokes[0].points[0].y, top + 10.0);
+
+        // Removing a page above pulls it back up.
+        note.remove_page(0).unwrap();
+        let top = note.page_tops()[2];
+        assert_eq!(note.pages[2].strokes[0].points[0].y, top + 10.0);
+
+        // Growing a page above pushes everything below it down.
+        note.set_page_size(0, PaperSize::Wide16x9.world());
+        let top = note.page_tops()[2];
+        assert_eq!(note.pages[2].strokes[0].points[0].y, top + 10.0);
+
+        // Reordering carries the ink with its own sheet.
+        note.move_page(2, 0);
+        assert_eq!(
+            note.pages[0].strokes[0].points[0].y,
+            note.page_tops()[0] + 10.0
+        );
+    }
+
+    #[test]
+    fn shift_snaps_shapes_to_regular_forms() {
+        // A nearly horizontal line becomes exactly horizontal, keeping its
+        // length so the gesture still reaches where the pen went.
+        let (x, y) = snap_shape_point(ShapeKind::Line, (10.0, 10.0), (110.0, 18.0));
+        assert!((y - 10.0).abs() < 1e-9, "y {y}");
+        assert!((x - 10.0 - (100.0f64 * 100.0 + 64.0).sqrt()).abs() < 1e-9);
+
+        // Diagonal gestures land on 45 degrees.
+        let (x, y) = snap_shape_point(ShapeKind::Line, (0.0, 0.0), (100.0, 80.0));
+        assert!((x - y).abs() < 1e-9, "x {x} y {y}");
+
+        // Boxes become squares, in the direction the pen went.
+        let (x, y) = snap_shape_point(ShapeKind::Rect, (0.0, 0.0), (120.0, -40.0));
+        assert_eq!((x, y), (120.0, -120.0));
+        let (x, y) = snap_shape_point(ShapeKind::Ellipse, (50.0, 50.0), (20.0, 90.0));
+        assert_eq!((x, y), (10.0, 90.0));
+    }
+
+    #[test]
+    fn a_lasso_selects_the_strokes_it_encloses() {
+        let inside = ink_at(50.0, 50.0);
+        let outside = ink_at(200.0, 200.0);
+        let crossing = Stroke {
+            points: vec![
+                Point {
+                    x: 40.0,
+                    y: 60.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 300.0,
+                    y: 60.0,
+                    p: 0.5,
+                },
+            ],
+            ..ink_at(0.0, 0.0)
+        };
+        let lasso = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+
+        assert!(stroke_touches_lasso(&inside, &lasso));
+        assert!(!stroke_touches_lasso(&outside, &lasso));
+        // Only part of the stroke has to be inside.
+        assert!(stroke_touches_lasso(&crossing, &lasso));
+        // A stray click is not a lasso.
+        assert!(!stroke_touches_lasso(&inside, &lasso[..2]));
+    }
+
+    #[test]
+    fn the_eraser_can_be_limited_to_highlighter_marks() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "test");
+        let pen = ink_at(50.0, 50.0);
+        let mut marker = ink_at(50.0, 50.0);
+        marker.id = 2;
+        marker.tool = StrokeTool::Highlighter;
+        note.pages[0].strokes = vec![pen, marker];
+        state.note = Some(note);
+
+        let every = erase_hits_cached(
+            state.note.as_ref(),
+            &state.bounds_cache,
+            &state.bounds_dirty,
+            0,
+            (50.0, 50.0),
+            10.0,
+            false,
+        );
+        assert_eq!(every.len(), 2);
+
+        let markers = erase_hits_cached(
+            state.note.as_ref(),
+            &state.bounds_cache,
+            &state.bounds_dirty,
+            0,
+            (50.0, 50.0),
+            10.0,
+            true,
+        );
+        assert_eq!(markers, vec![1], "only the highlighter should be hit");
+    }
+
+    #[test]
+    fn an_arrow_is_a_line_for_tapping_but_draws_a_head() {
+        let points = vec![
+            Point {
+                x: 10.0,
+                y: 10.0,
+                p: 0.5,
+            },
+            Point {
+                x: 90.0,
+                y: 50.0,
+                p: 0.5,
+            },
+        ];
+        assert_eq!(
+            shape_polygon(ShapeKind::Arrow, &points),
+            vec![(10.0, 10.0), (90.0, 50.0)]
+        );
+        assert!(!shape_contains(ShapeKind::Arrow, &points, 50.0, 30.0));
+    }
+
+    #[test]
+    fn new_pages_continue_the_paper_of_the_page_before_them() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.pages[0].pattern = PaperPattern::Grid;
+        note.page_sizes[0] = PaperSize::Wide16x9.world();
+        note.add_page();
+        assert_eq!(note.pages[1].pattern, PaperPattern::Grid);
+        assert_eq!(note.page_sizes[1], PaperSize::Wide16x9.world());
+    }
+
+    #[test]
+    fn page_removal_and_moving_carry_their_paper_along() {
+        let mut note = Note::new(NoteKind::Paged, "test");
+        note.add_page();
+        note.pages[0].pattern = PaperPattern::Ruled;
+        note.page_sizes[0] = PaperSize::A4Landscape.world();
+        note.pages[1].pattern = PaperPattern::Dots;
+
+        assert!(note.move_page(0, 1));
+        assert_eq!(note.pages[0].pattern, PaperPattern::Dots);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Ruled);
+        assert_eq!(note.page_sizes[1], PaperSize::A4Landscape.world());
+
+        let (removed, size) = note.remove_page(1).unwrap();
+        assert_eq!(removed.pattern, PaperPattern::Ruled);
+        assert_eq!(size, PaperSize::A4Landscape.world());
+        assert_eq!(note.pages.len(), 1);
+
+        // The last sheet of a note stays, so a note cannot lose all its pages.
+        assert!(note.remove_page(0).is_none());
+    }
+
+    #[test]
+    fn undo_restores_removed_pages_and_their_paper() {
+        let mut state = paged_state(3);
+        state.note.as_mut().unwrap().pages[1].pattern = PaperPattern::Dots;
+        state.note.as_mut().unwrap().page_sizes[1] = PaperSize::B5Portrait.world();
+        let page = state.note.as_ref().unwrap().pages[1].clone();
+        let action = Action::PageRemove {
+            index: 1,
+            page,
+            size: PaperSize::B5Portrait.world(),
+        };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(state.note.as_ref().unwrap().pages.len(), 2);
+
+        assert!(state.apply_action(&action, false));
+        let note = state.note.as_ref().unwrap();
+        assert_eq!(note.pages.len(), 3);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Dots);
+        assert_eq!(note.page_sizes[1], PaperSize::B5Portrait.world());
+    }
+
+    #[test]
+    fn undo_lifts_an_inserted_page_out_again() {
+        let mut state = paged_state(2);
+        let page = Page {
+            strokes: Vec::new(),
+            pattern: PaperPattern::Ruled,
+        };
+        let action = Action::PageInsert {
+            index: 1,
+            page: page.clone(),
+            size: PaperSize::A4Landscape.world(),
+        };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[1].pattern,
+            PaperPattern::Ruled
+        );
+
+        assert!(state.apply_action(&action, false));
+        let note = state.note.as_ref().unwrap();
+        assert_eq!(note.pages.len(), 2);
+        assert_eq!(note.pages[1].pattern, PaperPattern::Blank);
+    }
+
+    #[test]
+    fn page_moves_undo_in_both_directions() {
+        let mut state = paged_state(3);
+        state.note.as_mut().unwrap().pages[0].pattern = PaperPattern::Grid;
+        let action = Action::PageMove { from: 0, to: 2 };
+
+        assert!(state.apply_action(&action, true));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[2].pattern,
+            PaperPattern::Grid
+        );
+
+        assert!(state.apply_action(&action, false));
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[0].pattern,
+            PaperPattern::Grid
+        );
     }
 
     fn render_state(
@@ -4304,6 +5420,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.layout = note.layout();
         state.note = Some(note);
@@ -4362,6 +5479,7 @@ mod tests {
                     })
                     .collect(),
                 shape: None,
+                filled: false,
             });
         }
         state.note = Some(note);
@@ -4402,6 +5520,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         };
         state.note.as_mut().unwrap().pages[0]
             .strokes
@@ -4468,6 +5587,7 @@ mod tests {
                     })
                     .collect(),
                 shape: None,
+                filled: false,
             });
         }
         state.note = Some(note);
@@ -4546,6 +5666,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.note = Some(note);
         let background = infinite_palette(true).stops[2];
@@ -4649,6 +5770,7 @@ mod tests {
             width: 6.0,
             points,
             shape: None,
+            filled: false,
         };
         assert!(pressure_varies(&stroke));
         let mut surface = rasterize_stroke(&stroke, 100);
@@ -4679,6 +5801,7 @@ mod tests {
                 })
                 .collect(),
             shape: None,
+            filled: false,
         };
         assert!(!pressure_varies(&stroke));
         let mut surface = rasterize_stroke(&stroke, 100);
@@ -4712,6 +5835,71 @@ mod tests {
             }
         }
         surface
+    }
+
+    fn three_page_note() -> State {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Paged, "dirty pages");
+        note.add_page();
+        note.add_page();
+        state.layout = note.layout();
+        state.note = Some(note);
+        state
+    }
+
+    #[test]
+    fn drawing_marks_only_the_page_it_touched() {
+        let mut state = three_page_note();
+        // A note that was just saved has nothing to write.
+        state.mark_saved();
+        assert_eq!(state.changed_pages(), Some(Vec::new()));
+
+        let rect = state.layout[1];
+        pointer_down(&mut state, rect.x + 20.0, rect.y + 20.0, 0.5, false);
+        pointer_move(&mut state, rect.x + 60.0, rect.y + 40.0, 0.5);
+        assert!(pointer_up(&mut state, rect.x + 60.0, rect.y + 40.0, 0.5));
+
+        assert_eq!(
+            state.changed_pages(),
+            Some(vec![1]),
+            "only the page that got ink should be written"
+        );
+    }
+
+    #[test]
+    fn undo_and_page_changes_ask_for_more_than_one_page() {
+        let mut state = three_page_note();
+        state.mark_saved();
+        // Undo of a stroke only needs the page it belongs to.
+        state.mark_action_changed(&Action::Erase {
+            page: 2,
+            items: Vec::new(),
+        });
+        assert_eq!(state.changed_pages(), Some(vec![2]));
+
+        // A new page shifts the rows a save has to write.
+        state.mark_action_changed(&Action::AddPage { index: 3 });
+        assert_eq!(state.changed_pages(), None, "adding a page rewrites all");
+    }
+
+    #[test]
+    fn a_loaded_note_rewrites_every_page() {
+        let state = three_page_note();
+        assert_eq!(state.changed_pages(), None);
+    }
+
+    #[test]
+    fn undo_stack_stops_growing_at_its_limit() {
+        let mut state = State::new();
+        for index in 0..UNDO_LIMIT + 25 {
+            state.push_undo(Action::AddPage { index });
+        }
+        assert_eq!(state.undo.len(), UNDO_LIMIT);
+        // The oldest steps are the ones that go.
+        match state.undo.first() {
+            Some(Action::AddPage { index }) => assert_eq!(*index, 25),
+            _ => panic!("unexpected action at the bottom of the stack"),
+        }
     }
 
     #[test]
@@ -4805,6 +5993,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         };
         state.note.as_mut().unwrap().pages[0]
             .strokes
@@ -4850,6 +6039,7 @@ mod tests {
                 p: 0.5,
             }],
             shape: None,
+            filled: false,
         });
         state.note = Some(note);
         state.layout = Vec::new();
@@ -4950,6 +6140,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.selection = vec![1, 2];
         state.selection_page = Some(0);

@@ -86,6 +86,28 @@ label.subtitle {
   color: @accent_fg_color;
 }
 
+.sumi-toolbar button.preset {
+  min-width: 21px;
+  min-height: 21px;
+  padding: 0;
+  border-radius: 11px;
+  border: 1px solid alpha(@borders, 0.6);
+  box-shadow: 0 1px 3px alpha(black, 0.18);
+}
+
+.sumi-toolbar button.preset.selected {
+  border: 2px solid @accent_color;
+}
+
+.sumi-toolbar button.sumi-custom-color {
+  border: 1px dashed alpha(@borders, 0.9);
+  box-shadow: none;
+}
+
+.sumi-toolbar button.sumi-custom-color image {
+  opacity: 0.6;
+}
+
 button.swatch {
   min-width: 20px;
   min-height: 20px;
@@ -140,6 +162,21 @@ button.swatch.selected {
   font-size: 12px;
   font-weight: 600;
   opacity: 0.72;
+}
+
+/* Small choice buttons in the page menu (page numbers, paper, size). */
+.sumi-chip {
+  font-size: 12px;
+  min-height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 8px;
+}
+
+.sumi-chip.active {
+  background-color: alpha(@accent_bg_color, 0.24);
+  color: @accent_color;
+  font-weight: 600;
 }
 
 .sumi-zoom-label {

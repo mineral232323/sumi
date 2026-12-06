@@ -45,6 +45,14 @@ const ACTIONS: &[(&str, &str)] = &[
         include_str!("../assets/icons/actions/sumi-triangle-symbolic.svg"),
     ),
     (
+        "sumi-arrow-symbolic.svg",
+        include_str!("../assets/icons/actions/sumi-arrow-symbolic.svg"),
+    ),
+    (
+        "sumi-fill-symbolic.svg",
+        include_str!("../assets/icons/actions/sumi-fill-symbolic.svg"),
+    ),
+    (
         "sumi-infinite-symbolic.svg",
         include_str!("../assets/icons/actions/sumi-infinite-symbolic.svg"),
     ),

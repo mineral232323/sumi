@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::model::{Note, NoteKind, NoteMeta, Page, ToolSettings};
+use crate::model::{Note, NoteKind, NoteMeta, Page, SavedView, ToolSettings};
 
 pub struct Store {
     conn: Connection,
@@ -69,6 +69,44 @@ impl Store {
             .and_then(|json| serde_json::from_str::<ToolSettings>(&json).ok())
             .unwrap_or_default()
             .sanitized()
+    }
+
+    /// Where the note was left: camera and zoom, or `None` when it has never
+    /// been closed.
+    pub fn load_view(&self, note_id: &str) -> Option<SavedView> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [format!("view:{note_id}")],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        serde_json::from_str::<SavedView>(&json).ok()?.sanitized()
+    }
+
+    pub fn save_view(&self, note_id: &str, view: &SavedView) -> Result<(), String> {
+        let json = serde_json::to_string(view).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("view:{note_id}"), json],
+            )
+            .map_err(|e| format!("表示位置を保存できません: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_view(&self, note_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [format!("view:{note_id}")],
+            )
+            .map_err(|e| format!("表示位置を削除できません: {e}"))?;
+        Ok(())
     }
 
     pub fn save_tool_settings(&self, settings: &ToolSettings) -> Result<(), String> {
@@ -315,7 +353,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::{
-        Point, ShapeKind, Stroke, StrokeTool, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+        PenPreset, Point, SavedView, ShapeKind, Stroke, StrokeTool, Tool, HIGHLIGHTER_SIZE_RANGE,
+        PEN_SIZE_RANGE,
     };
 
     fn temp_store() -> (Store, PathBuf) {
@@ -344,6 +383,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         note.add_page();
         note
@@ -359,6 +399,7 @@ mod tests {
         assert_eq!(loaded.title, note.title);
 
         let mut changed = note.clone();
+        changed.pages[1].pattern = crate::model::PaperPattern::Grid;
         changed.pages[1].strokes.push(Stroke {
             id: 2,
             tool: StrokeTool::Pen,
@@ -370,10 +411,49 @@ mod tests {
                 p: 0.5,
             }],
             shape: None,
+            filled: false,
         });
         store.save(&changed, &[1]).unwrap();
         let loaded = store.load(&note.id).unwrap();
         assert_eq!(loaded.pages, changed.pages);
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remembers_where_each_note_was_left() {
+        let (store, dir) = temp_store();
+        let note = test_note();
+        store.save_all(&note).unwrap();
+        assert_eq!(store.load_view(&note.id), None);
+
+        let view = SavedView {
+            tx: -120.5,
+            ty: 48.25,
+            zoom: 1.75,
+        };
+        store.save_view(&note.id, &view).unwrap();
+        assert_eq!(store.load_view(&note.id), Some(view));
+
+        // Another note keeps its own spot.
+        assert_eq!(store.load_view("other-note"), None);
+
+        // A nonsensical view is ignored instead of dropping the user into it.
+        store
+            .conn
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = ?2",
+                params![
+                    "{\"tx\":0.0,\"ty\":0.0,\"zoom\":900.0}",
+                    format!("view:{}", note.id)
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.load_view(&note.id), None);
+
+        store.save_view(&note.id, &view).unwrap();
+        store.delete_view(&note.id).unwrap();
+        assert_eq!(store.load_view(&note.id), None);
         drop(store);
         let _ = fs::remove_dir_all(dir);
     }
@@ -387,6 +467,27 @@ mod tests {
             pen_size: 7.5,
             highlighter_size: 30.0,
             eraser_size: 40.0,
+            tool: Tool::Highlighter,
+            pen_color: "#2e9e6b".to_string(),
+            highlight_color: "#9bd7ff".to_string(),
+            shape_kind: ShapeKind::Ellipse,
+            shape_filled: true,
+            eraser_marker_only: true,
+            touch_pan: true,
+            presets: vec![
+                PenPreset {
+                    color: "#1f2933".to_string(),
+                    width: 2.5,
+                },
+                PenPreset {
+                    color: "#e5484d".to_string(),
+                    width: 6.0,
+                },
+                PenPreset {
+                    color: "#2f6fed".to_string(),
+                    width: 4.5,
+                },
+            ],
         };
         store.save_tool_settings(&settings).unwrap();
         assert_eq!(store.load_tool_settings(), settings);
@@ -408,6 +509,26 @@ mod tests {
         assert_eq!(loaded.pen_size, PEN_SIZE_RANGE.1);
         assert_eq!(loaded.highlighter_size, HIGHLIGHTER_SIZE_RANGE.0);
         assert_eq!(loaded.eraser_size, 26.0);
+        // Tool, colours and presets survive a round trip and are repaired when
+        // they make no sense.
+        assert_eq!(loaded.tool, Tool::Pen);
+        assert_eq!(loaded.pen_color, ToolSettings::default().pen_color);
+        assert_eq!(loaded.presets.len(), crate::model::PRESET_SLOTS);
+
+        store
+            .conn
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'tool'",
+                params![
+                    "{\"pen_color\":\"not a colour\",\"highlight_color\":\"#12345\",\"presets\":[{\"color\":\"#abc\",\"width\":-5.0}],\"tool\":\"shape\"}"
+                ],
+            )
+            .unwrap();
+        let loaded = store.load_tool_settings();
+        assert_eq!(loaded.tool, Tool::Shape);
+        assert_eq!(loaded.pen_color, ToolSettings::default().pen_color);
+        assert_eq!(loaded.presets[0].width, PEN_SIZE_RANGE.0);
+        assert_eq!(loaded.presets.len(), crate::model::PRESET_SLOTS);
         drop(store);
         let _ = fs::remove_dir_all(dir);
     }
@@ -434,6 +555,7 @@ mod tests {
                 },
             ],
             shape: Some(ShapeKind::Rect),
+            filled: false,
         });
         store.save_all(&note).unwrap();
         let loaded = store.load(&note.id).unwrap();

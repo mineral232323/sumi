@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -14,12 +15,18 @@ use libadwaita::prelude::*;
 
 use crate::canvas::{Canvas, Tool, ViewInfo};
 use crate::model::{
-    now_secs, Note, NoteKind, NoteMeta, Page, ShapeKind, ToolSettings, ERASER_SIZE_RANGE,
-    HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PaperPattern, PaperSize, PenPreset,
+    SavedView, ShapeKind, ToolSettings, ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::store::Store;
 
+/// Writing stops for this long and the note is saved, so a burst of strokes
+/// costs one save instead of one write per stroke.
+const AUTOSAVE_DEBOUNCE_SECONDS: u32 = 4;
+
+/// Backstop for anything the debounce missed, such as a change that never
+/// reaches `mark_dirty`.
 const AUTOSAVE_SECONDS: u32 = 60;
 
 const PEN_COLORS: [(&str, &str); 6] = [
@@ -39,6 +46,14 @@ const HIGHLIGHT_COLORS: [(&str, &str); 5] = [
     ("orange", "#ffd3a5"),
 ];
 
+/// One quick pen preset: a swatch that applies a colour and width, or stores
+/// the current ones when right-clicked.
+struct PresetButton {
+    button: gtk::Button,
+    provider: gtk::CssProvider,
+    class: String,
+}
+
 struct Toolbar {
     root: gtk::Box,
     pen: gtk::ToggleButton,
@@ -49,12 +64,16 @@ struct Toolbar {
     hand: gtk::ToggleButton,
     shape_picker: gtk::Box,
     shape_buttons: Vec<(gtk::ToggleButton, ShapeKind)>,
+    shape_fill: gtk::ToggleButton,
     palette: gtk::Box,
     pen_palette: gtk::Box,
     highlight_palette: gtk::Box,
     size: gtk::Scale,
     size_value: gtk::Label,
     swatches: Vec<(gtk::Button, String, bool)>,
+    presets: Vec<PresetButton>,
+    custom_color: gtk::Button,
+    custom_provider: gtk::CssProvider,
 }
 
 impl Toolbar {
@@ -237,8 +256,13 @@ struct AppState {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
-    pending: HashMap<String, Note>,
-    saved_pages: HashMap<String, Vec<Page>>,
+    shape_filled: bool,
+    eraser_marker_only: bool,
+    presets: Vec<PenPreset>,
+    /// One-finger touch pans instead of drawing.
+    touch_pan: bool,
+    /// Ids of notes with unsaved changes.
+    pending: HashSet<String>,
     rebuilding: bool,
     adjusting: bool,
     syncing_toggle: bool,
@@ -252,16 +276,23 @@ impl AppState {
             rows: HashMap::new(),
             active_id: None,
             active_kind: None,
-            active_tool: Tool::Pen,
-            last_non_eraser: Tool::Pen,
-            pen_color: PEN_COLORS[0].1.to_string(),
-            highlight_color: HIGHLIGHT_COLORS[0].1.to_string(),
+            active_tool: settings.tool,
+            last_non_eraser: if settings.tool == Tool::Eraser {
+                Tool::Pen
+            } else {
+                settings.tool
+            },
+            pen_color: settings.pen_color.clone(),
+            highlight_color: settings.highlight_color.clone(),
             pen_size: settings.pen_size,
             highlighter_size: settings.highlighter_size,
             eraser_size: settings.eraser_size,
-            shape_kind: ShapeKind::Line,
-            pending: HashMap::new(),
-            saved_pages: HashMap::new(),
+            shape_kind: settings.shape_kind,
+            shape_filled: settings.shape_filled,
+            eraser_marker_only: settings.eraser_marker_only,
+            presets: settings.presets.clone(),
+            touch_pan: settings.touch_pan,
+            pending: HashSet::new(),
             rebuilding: false,
             adjusting: false,
             syncing_toggle: false,
@@ -273,6 +304,14 @@ impl AppState {
             pen_size: self.pen_size,
             highlighter_size: self.highlighter_size,
             eraser_size: self.eraser_size,
+            tool: self.active_tool,
+            pen_color: self.pen_color.clone(),
+            highlight_color: self.highlight_color.clone(),
+            shape_kind: self.shape_kind,
+            shape_filled: self.shape_filled,
+            eraser_marker_only: self.eraser_marker_only,
+            presets: self.presets.clone(),
+            touch_pan: self.touch_pan,
         }
     }
 }
@@ -301,13 +340,18 @@ struct App {
     toolbar: Toolbar,
     page_pill: gtk::Box,
     zoom_pill: gtk::Box,
-    page_label: gtk::Label,
+    page_label: gtk::Button,
     zoom_label: gtk::Button,
     prev_btn: gtk::Button,
     next_btn: gtk::Button,
     add_page_btn: gtk::Button,
     store: RefCell<Store>,
     state: RefCell<AppState>,
+    /// Pending autosave, cancelled and restarted on every change.
+    autosave: Cell<Option<glib::SourceId>>,
+    /// Notes dropped from the sidebar whose files are still on disk, so the
+    /// toast can put them back.
+    trash: RefCell<Vec<String>>,
 }
 
 pub fn build(application: &adw::Application) {
@@ -531,10 +575,13 @@ pub fn build(application: &adw::Application) {
         add_page_btn,
         store: RefCell::new(store),
         state: RefCell::new(AppState::new(stored_settings)),
+        autosave: Cell::new(None),
+        trash: RefCell::new(Vec::new()),
     });
 
     app.wire();
     app.restore_tool_settings();
+    app.refresh_presets();
     app.window.present();
     APP_HOLDER.with(|slot| {
         *slot.borrow_mut() = Some(app);
@@ -604,6 +651,17 @@ fn build_toolbar() -> Toolbar {
         shape_picker.append(&button);
         shape_buttons.push((button, kind));
     }
+    // Fill toggle: shapes are drawn as outlines unless this is on.
+    let shape_fill = gtk::ToggleButton::new();
+    let fill_icon = gtk::Image::from_icon_name("sumi-fill-symbolic");
+    fill_icon.set_pixel_size(17);
+    shape_fill.set_child(Some(&fill_icon));
+    shape_fill.set_tooltip_text(Some("図形を塗りつぶす"));
+    shape_fill.add_css_class("tool");
+    shape_fill.set_focus_on_click(false);
+    shape_picker.append(&separator());
+    shape_picker.append(&shape_fill);
+
     shape_picker.set_visible(false);
     root.append(&shape_picker);
 
@@ -624,9 +682,54 @@ fn build_toolbar() -> Toolbar {
     }
     highlight_palette.set_visible(false);
 
+    // Quick presets: a tap applies the colour and width, a right click stores
+    // the ones in use now.
+    let mut presets = Vec::new();
+    for index in 0..crate::model::PRESET_SLOTS {
+        let button = gtk::Button::new();
+        button.add_css_class("preset");
+        button.set_size_request(21, 21);
+        button.set_valign(gtk::Align::Center);
+        button.set_focus_on_click(false);
+        let class = format!("sumi-preset-{index}");
+        button.add_css_class(&class);
+        let provider = gtk::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        root.append(&button);
+        presets.push(PresetButton {
+            button,
+            provider,
+            class,
+        });
+    }
+    root.append(&separator());
+
     let palette = gtk::Box::new(Orientation::Horizontal, 0);
     palette.append(&pen_palette);
     palette.append(&highlight_palette);
+    let custom_color = gtk::Button::new();
+    custom_color.add_css_class("swatch");
+    custom_color.set_child(Some(&gtk::Image::from_icon_name("color-select-symbolic")));
+    custom_color.set_tooltip_text(Some("色を選択"));
+    custom_color.set_focus_on_click(false);
+    custom_color.set_size_request(21, 21);
+    custom_color.set_valign(gtk::Align::Center);
+    custom_color.add_css_class("sumi-custom-color");
+    let custom_provider = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &custom_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    palette.append(&custom_color);
     root.append(&palette);
     root.append(&separator());
 
@@ -651,12 +754,16 @@ fn build_toolbar() -> Toolbar {
         hand,
         shape_picker,
         shape_buttons,
+        shape_fill,
         palette,
         pen_palette,
         highlight_palette,
         size,
         size_value,
         swatches,
+        presets,
+        custom_color,
+        custom_provider,
     }
 }
 
@@ -710,7 +817,7 @@ fn separator() -> gtk::Separator {
     sep
 }
 
-fn build_page_pill() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button, gtk::Button) {
+fn build_page_pill() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Button, gtk::Button) {
     let pill = gtk::Box::new(Orientation::Horizontal, 2);
     pill.add_css_class("sumi-pill");
 
@@ -721,9 +828,12 @@ fn build_page_pill() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button, gtk::Bu
     next.set_tooltip_text(Some("次のページ"));
     next.add_css_class("flat");
 
-    let label = gtk::Label::new(Some("1 / 1"));
-    label.set_width_chars(6);
+    // The page count doubles as the button that opens the page menu.
+    let label = gtk::Button::with_label("1 / 1");
+    label.set_tooltip_text(Some("ページ一覧と用紙"));
+    label.add_css_class("flat");
     label.add_css_class("sumi-pill-label");
+    label.set_size_request(58, -1);
 
     let add = gtk::Button::from_icon_name("list-add-symbolic");
     add.set_tooltip_text(Some("ページを追加"));
@@ -772,15 +882,11 @@ impl App {
             self.canvas.set_callbacks(
                 move || {
                     if let Some(app) = weak.upgrade() {
-                        // One deep clone per commit: the save snapshot. Row and
-                        // header updates read the note in place.
-                        app.canvas.with_note(|note| {
-                            app.update_row(note);
-                            app.update_header(note);
-                        });
-                        if let Some(note) = app.canvas.note() {
-                            app.queue_save(note);
-                        }
+                        // Row and header updates read the note in place; the
+                        // save reads it again when it runs, so a stroke never
+                        // clones the whole note.
+                        app.canvas.with_note(|note| app.update_row(note));
+                        app.mark_dirty();
                     }
                 },
                 move |info| {
@@ -821,7 +927,49 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.state.borrow_mut().shape_kind = kind;
                     app.canvas.set_shape_kind(kind);
+                    app.persist_tool_settings();
                     app.canvas.area.grab_focus();
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.shape_fill.connect_toggled(move |button| {
+                if let Some(app) = weak.upgrade() {
+                    let on = button.is_active();
+                    app.state.borrow_mut().shape_filled = on;
+                    app.canvas.set_shape_filled(on);
+                    app.persist_tool_settings();
+                }
+            });
+        }
+
+        // Presets: a tap applies, a right click stores the current pen.
+        for (index, preset) in self.toolbar.presets.iter().enumerate() {
+            let weak = Rc::downgrade(self);
+            preset.button.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.apply_preset(index);
+                }
+            });
+            let weak = Rc::downgrade(self);
+            let button = preset.button.clone();
+            let right_click = gtk::GestureClick::new();
+            right_click.set_button(gdk::BUTTON_SECONDARY);
+            right_click.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(app) = weak.upgrade() {
+                    app.store_preset(index);
+                }
+            });
+            button.add_controller(right_click);
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.custom_color.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.choose_custom_color();
                 }
             });
         }
@@ -920,6 +1068,15 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.canvas.add_page();
                     app.canvas.area.grab_focus();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let anchor = self.page_label.clone();
+            self.page_label.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.show_page_menu(&anchor);
                 }
             });
         }
@@ -1044,19 +1201,33 @@ impl App {
         self.build_content_menu();
         self.build_empty_page();
 
+        // The sidebar speaks in relative times, so keep them moving while the
+        // window stays open rather than only on the next edit.
+        {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_seconds_local(30, move || {
+                let Some(app) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                app.refresh_times();
+                glib::ControlFlow::Continue
+            });
+        }
+
         // Window close saves pending changes.
         {
             let weak = Rc::downgrade(self);
             self.window.connect_close_request(move |_| {
                 if let Some(app) = weak.upgrade() {
                     app.flush_saves();
+                    app.remember_view();
                 }
                 glib::Propagation::Proceed
             });
         }
 
-        // Autosave once a minute. Changes remain in memory until then;
-        // manual save, note switching, and window close flush immediately.
+        // Backstop: normally the debounced save has already written everything.
+        // Manual save, note switching, and window close flush immediately too.
         {
             let weak = Rc::downgrade(self);
             glib::timeout_add_seconds_local(AUTOSAVE_SECONDS, move || {
@@ -1069,7 +1240,9 @@ impl App {
 
         self.wire_shortcuts();
         self.wire_tool_wheel();
-        self.apply_tool(Tool::Pen);
+        // Start with the tool the settings remembered, not always the pen.
+        let tool = self.state.borrow().active_tool;
+        self.activate_tool(tool);
         self.reload();
     }
 
@@ -1249,6 +1422,10 @@ impl App {
                     app.canvas.set_space_down(true);
                     return glib::Propagation::Stop;
                 }
+                if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                    // Shift makes the shape tool snap; other handlers still see it.
+                    app.canvas.set_shift_down(true);
+                }
                 if ctrl && (key == gdk::Key::s || key == gdk::Key::S) {
                     app.save_now();
                     return glib::Propagation::Stop;
@@ -1370,6 +1547,9 @@ impl App {
                 }
                 if key == gdk::Key::space {
                     app.canvas.set_space_down(false);
+                }
+                if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                    app.canvas.set_shift_down(false);
                 }
             });
         }
@@ -1504,7 +1684,9 @@ impl App {
                     pop.popdown();
                 }
                 if let Some(app) = weak.upgrade() {
-                    app.rename_current();
+                    if let Some(id) = app.canvas.note_id() {
+                        app.rename_note(&id);
+                    }
                 }
             });
         }
@@ -1525,6 +1707,55 @@ impl App {
         }
         body.append(&fit);
 
+        let touch_pan = {
+            let on = self.state.borrow().touch_pan;
+            let (button, state) =
+                menu_toggle("input-tablet-symbolic", "1本指タッチ", touch_pan_state(on));
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    let on = !app.state.borrow().touch_pan;
+                    app.state.borrow_mut().touch_pan = on;
+                    app.canvas.set_touch_pan(on);
+                    app.persist_tool_settings();
+                    state.set_text(touch_pan_state(on));
+                    app.canvas.area.grab_focus();
+                }
+            });
+            button
+        };
+        body.append(&touch_pan);
+
+        let eraser_mode = {
+            let on = self.state.borrow().eraser_marker_only;
+            let (button, state) = menu_toggle(
+                "sumi-highlighter-symbolic",
+                "消しゴムの範囲",
+                eraser_mode_state(on),
+            );
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    let on = !app.state.borrow().eraser_marker_only;
+                    app.state.borrow_mut().eraser_marker_only = on;
+                    app.canvas.set_eraser_marker_only(on);
+                    app.persist_tool_settings();
+                    state.set_text(eraser_mode_state(on));
+                    app.canvas.area.grab_focus();
+                }
+            });
+            button
+        };
+        body.append(&eraser_mode);
+
         body.append(&gtk::Separator::new(Orientation::Horizontal));
 
         let delete = menu_button("edit-delete-symbolic", "削除", "");
@@ -1537,7 +1768,9 @@ impl App {
                     pop.popdown();
                 }
                 if let Some(app) = weak.upgrade() {
-                    app.delete_current();
+                    if let Some(id) = app.canvas.note_id() {
+                        app.delete_note(&id);
+                    }
                 }
             });
         }
@@ -1656,6 +1889,22 @@ impl App {
         for meta in &shown {
             let (row, title, subtitle) = build_note_row(meta);
             self.note_list.append(&row);
+            // Right-clicking a row offers the actions for that note, whether or
+            // not it is the one on screen.
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            {
+                let weak = Rc::downgrade(self);
+                let row = row.clone();
+                let id = meta.id.clone();
+                right.connect_pressed(move |gesture, _, x, y| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    if let Some(app) = weak.upgrade() {
+                        app.show_note_menu(&id, &row, x, y);
+                    }
+                });
+            }
+            row.add_controller(right);
             self.state
                 .borrow_mut()
                 .rows
@@ -1698,6 +1947,9 @@ impl App {
     }
 
     fn open_note(self: &Rc<Self>, note: Note) {
+        // Whatever the note on screen was showing is about to be replaced, so
+        // store its camera first; this covers every way a note is opened.
+        self.remember_view();
         let pdf = if note.kind == NoteKind::Pdf {
             note.pdf_file.as_ref().and_then(|name| {
                 let path = self.store.borrow().pdf_path(name);
@@ -1716,11 +1968,9 @@ impl App {
             st.active_kind = Some(note.kind);
         }
         self.canvas.set_note(Some(note.clone()), pdf);
-        if let Some(current) = self.canvas.note() {
-            self.state
-                .borrow_mut()
-                .saved_pages
-                .insert(current.id.clone(), current.pages.clone());
+        // Land where the note was left, and only fit when it has no view yet.
+        if let Some(view) = self.store.borrow().load_view(&note.id) {
+            self.canvas.set_view_camera(view.tx, view.ty, view.zoom);
         }
         self.update_header(&note);
         self.update_view(self.canvas.view_info());
@@ -1781,45 +2031,69 @@ impl App {
                     return;
                 };
                 app.window.set_cursor_from_name(Some("wait"));
-                let inspected = pdf::inspect(&path);
-                app.window.set_cursor_from_name(None);
-                let (_count, sizes) = match inspected {
-                    Ok(value) => value,
-                    Err(error) => {
-                        app.toast(&error);
-                        return;
-                    }
-                };
-                app.flush_saves();
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("PDFノート")
-                    .to_string();
-                let mut note = Note::from_pdf(title, sizes);
-                match app.store.borrow().import_pdf(&note.id, &path) {
-                    Ok(name) => note.pdf_file = Some(name),
-                    Err(error) => {
-                        app.toast(&error);
-                        return;
-                    }
-                }
-                if let Err(error) = app.store.borrow().save_all(&note) {
-                    app.toast(&error);
-                    return;
-                }
-                app.state.borrow_mut().metas.insert(0, note.meta());
-                app.state.borrow_mut().active_id = Some(note.id.clone());
-                app.open_note(note);
+                // Reading the page sizes of a big PDF takes long enough that the
+                // busy cursor should be on screen first.
+                let busy = app.clone();
+                glib::idle_add_local_once(move || busy.import_pdf_file(path));
             },
         );
     }
 
-    fn export_pdf(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
-            return;
+    /// Read a chosen PDF into a new note. Runs from an idle callback so the
+    /// window can show the busy cursor while a large file is parsed.
+    fn import_pdf_file(self: &Rc<Self>, path: PathBuf) {
+        let inspected = pdf::inspect(&path);
+        self.window.set_cursor_from_name(None);
+        let (_count, sizes) = match inspected {
+            Ok(value) => value,
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
         };
+        self.flush_saves();
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PDFノート")
+            .to_string();
+        let mut note = Note::from_pdf(title, sizes);
+        match self.store.borrow().import_pdf(&note.id, &path) {
+            Ok(name) => note.pdf_file = Some(name),
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
+        }
+        if let Err(error) = self.store.borrow().save_all(&note) {
+            self.toast(&error);
+            return;
+        }
+        self.state.borrow_mut().metas.insert(0, note.meta());
+        self.state.borrow_mut().active_id = Some(note.id.clone());
+        self.open_note(note);
+    }
+
+    fn export_pdf(self: &Rc<Self>) {
+        if let Some(note) = self.canvas.note() {
+            self.export_note_pdf(note);
+        }
+    }
+
+    /// Write out one note, open or not.
+    fn export_note(self: &Rc<Self>, id: &str) {
+        if self.canvas.note_id().as_deref() == Some(id) {
+            self.export_pdf();
+            return;
+        }
+        match self.store.borrow().load(id) {
+            Ok(note) => self.export_note_pdf(note),
+            Err(error) => self.toast(&error),
+        }
+    }
+
+    fn export_note_pdf(self: &Rc<Self>, note: Note) {
         let dialog = gtk::FileDialog::builder()
             .title("PDFに書き出す")
             .modal(true)
@@ -1866,14 +2140,175 @@ impl App {
                 };
 
                 app.window.set_cursor_from_name(Some("wait"));
-                let result = crate::export::export(&note, pdf.as_ref(), &path);
-                app.window.set_cursor_from_name(None);
-                match result {
-                    Ok(count) => app.toast(&format!("{count}ページをPDFに書き出しました")),
-                    Err(error) => app.toast(&error),
-                }
+                // Writing a long note out blocks the main loop, so let the busy
+                // cursor reach the screen before the work starts.
+                let busy = app.clone();
+                glib::idle_add_local_once(move || {
+                    busy.window.set_cursor_from_name(Some("wait"));
+                    let result = crate::export::export(&note, pdf.as_ref(), &path);
+                    busy.window.set_cursor_from_name(None);
+                    match result {
+                        Ok(count) => busy.toast(&format!("{count}ページをPDFに書き出しました")),
+                        Err(error) => busy.toast(&error),
+                    }
+                });
             },
         );
+    }
+
+    /// The page list and the paper choices for the page on screen, opened from
+    /// the page count in the top-left pill.
+    fn show_page_menu(self: &Rc<Self>, anchor: &gtk::Button) {
+        let Some((current, pattern, size, count)) = self.canvas.page_paper() else {
+            return;
+        };
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.connect_closed(|popover| popover.unparent());
+
+        let body = gtk::Box::new(Orientation::Vertical, 2);
+        body.add_css_class("sumi-menu");
+        body.set_width_request(236);
+
+        let heading = gtk::Label::new(Some(&format!("ページ {} / {}", current + 1, count)));
+        heading.set_xalign(0.0);
+        heading.add_css_class("menu-item-subtitle");
+        heading.set_margin_start(10);
+        heading.set_margin_top(4);
+        heading.set_margin_bottom(4);
+        body.append(&heading);
+
+        // Every page as a number, so a long note can be jumped through without
+        // scrolling to the sheet first.
+        let numbers = gtk::FlowBox::new();
+        numbers.set_selection_mode(gtk::SelectionMode::None);
+        numbers.set_max_children_per_line(8);
+        numbers.set_row_spacing(4);
+        numbers.set_column_spacing(4);
+        numbers.set_margin_start(8);
+        numbers.set_margin_end(8);
+        numbers.set_margin_top(2);
+        numbers.set_margin_bottom(6);
+        for index in 0..count {
+            let number = chip(&format!("{}", index + 1), index == current);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            number.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.goto_page(index);
+                }
+            });
+            numbers.insert(&number, -1);
+        }
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_max_content_height(168);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&numbers));
+        body.append(&scroll);
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        // A row that acts on the page on screen once the menu has closed.
+        macro_rules! row {
+            ($icon:expr, $label:expr, $run:expr) => {{
+                let button = menu_button($icon, $label, "");
+                let weak = Rc::downgrade(self);
+                let pop = popover.downgrade();
+                let run: fn(&App) = $run;
+                button.connect_clicked(move |_| {
+                    if let Some(pop) = pop.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        run(&app);
+                    }
+                });
+                button
+            }};
+        }
+
+        body.append(&row!(
+            "list-add-symbolic",
+            "上に白紙を挿入",
+            |app: &App| {
+                app.canvas.insert_page(true);
+            }
+        ));
+        body.append(&row!(
+            "list-add-symbolic",
+            "下に白紙を挿入",
+            |app: &App| {
+                app.canvas.insert_page(false);
+            }
+        ));
+        body.append(&row!(
+            "edit-copy-symbolic",
+            "このページを複製",
+            |app: &App| {
+                app.canvas.duplicate_page();
+            }
+        ));
+        body.append(&row!("go-up-symbolic", "上へ移動", |app: &App| {
+            app.canvas.move_page(-1);
+        }));
+        body.append(&row!("go-down-symbolic", "下へ移動", |app: &App| {
+            app.canvas.move_page(1);
+        }));
+        if count > 1 {
+            let delete = row!(
+                "edit-delete-symbolic",
+                "このページを削除",
+                |app: &App| {
+                    app.canvas.delete_page();
+                }
+            );
+            delete.add_css_class("destructive-action");
+            body.append(&delete);
+        }
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        let paper = chip_row("用紙");
+        for choice in PaperPattern::ALL {
+            let button = chip(choice.label(), choice == pattern);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.set_page_paper(choice, size);
+                }
+            });
+            paper.append(&button);
+        }
+        body.append(&paper);
+
+        let sheet = chip_row("サイズ");
+        for choice in PaperSize::ALL {
+            let button = chip(choice.label(), choice == size);
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.canvas.set_page_paper(pattern, choice);
+                }
+            });
+            sheet.append(&button);
+        }
+        body.append(&sheet);
+
+        popover.set_child(Some(&body));
+        popover.popup();
     }
 
     fn show_empty(self: &Rc<Self>) {
@@ -1897,63 +2332,134 @@ impl App {
         self.note_list.unselect_all();
     }
 
-    fn queue_save(&self, note: Note) {
-        self.state
-            .borrow_mut()
-            .pending
-            .insert(note.id.clone(), note);
+    /// Store where the open note is being viewed, so reopening it lands on the
+    /// same spot instead of jumping back to the start.
+    fn remember_view(&self) {
+        let Some(id) = self.canvas.note_id() else {
+            return;
+        };
+        let (tx, ty, zoom) = self.canvas.view_camera();
+        let view = SavedView { tx, ty, zoom };
+        if let Err(error) = self.store.borrow().save_view(&id, &view) {
+            eprintln!("[sumi:settings] {error}");
+        }
     }
 
-    fn save_now(self: &Rc<Self>) {
-        let had_changes = !self.state.borrow().pending.is_empty();
-        if self.flush_saves() {
-            if had_changes {
-                self.toast("保存しました");
-            } else {
-                self.toast("保存する変更はありません");
+    /// Remember that the open note has unsaved changes, and (re)start the
+    /// debounce so a burst of strokes is written as one save.
+    fn mark_dirty(self: &Rc<Self>) {
+        let Some(id) = self.canvas.note_id() else {
+            return;
+        };
+        self.state.borrow_mut().pending.insert(id);
+        self.refresh_save_state();
+        self.schedule_autosave();
+        // update_row reordered the metas; the rows follow here so the sidebar
+        // looks the same way the next launch will.
+        self.refresh_list();
+    }
+
+    /// Redraw the relative times in the sidebar without touching the rows.
+    fn refresh_times(&self) {
+        let times: Vec<(String, String)> = {
+            let st = self.state.borrow();
+            st.displayed
+                .iter()
+                .filter_map(|id| st.metas.iter().find(|m| &m.id == id))
+                .map(|meta| (meta.id.clone(), subtitle_text(meta)))
+                .collect()
+        };
+        let st = self.state.borrow();
+        for (id, text) in times {
+            if let Some(row) = st.rows.get(&id) {
+                row.subtitle.set_text(&text);
             }
         }
     }
 
-    /// Write pending notes. Returns true when everything was saved.
+    /// Save a few seconds after the writing stops.
+    fn schedule_autosave(self: &Rc<Self>) {
+        if let Some(source) = self.autosave.take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_seconds_local_once(AUTOSAVE_DEBOUNCE_SECONDS, move || {
+            if let Some(app) = weak.upgrade() {
+                app.autosave.take();
+                app.flush_saves();
+            }
+        });
+        self.autosave.set(Some(source));
+    }
+
+    /// Whether the open note has changes that are not on disk yet.
+    fn has_pending_changes(&self) -> bool {
+        self.state
+            .try_borrow()
+            .map(|st| !st.pending.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The save button only lights up when there is something to write, and the
+    /// header marks the note as unsaved.
+    fn refresh_save_state(&self) {
+        let has_note = self
+            .state
+            .try_borrow()
+            .map(|st| st.active_id.is_some())
+            .unwrap_or(false);
+        let dirty = self.has_pending_changes();
+        self.save_btn.set_sensitive(has_note && dirty);
+        self.canvas.with_note(|note| self.update_header(note));
+    }
+
+    fn save_now(self: &Rc<Self>) {
+        if !self.has_pending_changes() {
+            self.toast("保存する変更はありません");
+            return;
+        }
+        if self.flush_saves() {
+            self.toast("保存しました");
+        }
+    }
+
+    /// Write the notes with pending changes. Returns true when everything was
+    /// written.
     fn flush_saves(&self) -> bool {
-        let pending: Vec<Note> = {
+        let pending: Vec<String> = {
             let mut st = self.state.borrow_mut();
             if st.pending.is_empty() {
                 return true;
             }
-            st.pending.drain().map(|(_, note)| note).collect()
+            st.pending.drain().collect()
         };
         let mut ok = true;
-        let mut failed = Vec::new();
         let mut error_message = None;
-        for note in pending {
-            let saved = self.state.borrow().saved_pages.get(&note.id).cloned();
-            let dirty = dirty_page_indices(saved.as_deref(), &note.pages);
-            match self.store.borrow().save(&note, &dirty) {
-                Ok(()) => {
-                    self.state
-                        .borrow_mut()
-                        .saved_pages
-                        .insert(note.id.clone(), note.pages.clone());
-                    self.update_row(&note);
+        for id in pending {
+            // Switching notes flushes first, so a pending note that is not open
+            // has already been written.
+            if self.canvas.note_id().as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            let saved = self
+                .canvas
+                .save_note(|note, pages| self.store.borrow().save(note, pages));
+            match saved {
+                Some(Ok(())) => {
+                    self.canvas.with_note(|note| self.update_row(note));
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     ok = false;
                     error_message = Some(error);
-                    failed.push(note);
+                    self.state.borrow_mut().pending.insert(id);
                 }
-            }
-        }
-        if !failed.is_empty() {
-            let mut st = self.state.borrow_mut();
-            for note in failed {
-                st.pending.insert(note.id.clone(), note);
+                None => {}
             }
         }
         if let Some(error) = error_message {
             self.toast(&error);
         }
+        self.refresh_save_state();
         ok
     }
 
@@ -1965,13 +2471,14 @@ impl App {
         self.zoom_pill.set_visible(has_note);
         self.undo_btn.set_sensitive(info.can_undo);
         self.redo_btn.set_sensitive(info.can_redo);
-        self.save_btn.set_sensitive(has_note);
+        self.save_btn
+            .set_sensitive(has_note && self.has_pending_changes());
 
         let show_pages = has_note && info.kind != Some(NoteKind::Infinite);
         self.page_pill.set_visible(show_pages);
         let pages = info.page_count.max(1);
         self.page_label
-            .set_text(&format!("{} / {}", info.page.min(pages - 1) + 1, pages));
+            .set_label(&format!("{} / {}", info.page.min(pages - 1) + 1, pages));
         self.add_page_btn
             .set_visible(info.kind == Some(NoteKind::Paged));
 
@@ -1991,11 +2498,14 @@ impl App {
         } else {
             note.title.as_str()
         };
-        let subtitle = match note.kind {
+        let mut subtitle = match note.kind {
             NoteKind::Infinite => "無限キャンバス".to_string(),
             NoteKind::Paged => format!("ページノート · {}ページ", note.pages.len()),
             NoteKind::Pdf => format!("PDF · {}ページ", note.pages.len()),
         };
+        if self.has_pending_changes() {
+            subtitle.push_str(" · 未保存");
+        }
         self.window_title.set_title(title);
         self.window_title.set_subtitle(&subtitle);
         self.window.set_title(Some(&format!("{title} — Sumi")));
@@ -2008,6 +2518,10 @@ impl App {
             if let Some(existing) = st.metas.iter_mut().find(|m| m.id == meta.id) {
                 *existing = meta.clone();
             }
+            // The sidebar shows the most recently written note first, so a note
+            // that was just touched climbs to the top of the list.
+            st.metas
+                .sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
             if let Some(row) = st.rows.get(&meta.id) {
                 let title = if meta.title.trim().is_empty() {
                     "無題のノート".to_string()
@@ -2021,15 +2535,166 @@ impl App {
     }
 
     /// Apply the persisted global tool widths to the canvas at startup.
-    fn restore_tool_settings(&self) {
+    fn restore_tool_settings(self: &Rc<Self>) {
         let settings = self.state.borrow().tool_settings();
         self.canvas.set_pen_size(settings.pen_size);
         self.canvas.set_highlighter_size(settings.highlighter_size);
         self.canvas.set_eraser_size(settings.eraser_size);
+        self.canvas.set_touch_pan(settings.touch_pan);
+        self.activate_tool(settings.tool);
+        self.canvas.set_shape_kind(settings.shape_kind);
+        self.canvas.set_shape_filled(settings.shape_filled);
+        self.canvas
+            .set_eraser_marker_only(settings.eraser_marker_only);
+        self.toolbar.shape_fill.set_active(settings.shape_filled);
         self.update_tool_ui();
     }
 
     /// Write the current tool widths so the next note, page and launch reuse them.
+    /// Paint the preset swatches with the colours they hold, and ring the one
+    /// that matches the pen in use.
+    fn refresh_presets(&self) {
+        let (presets, pen_color) = {
+            let st = self.state.borrow();
+            (st.presets.clone(), st.pen_color.clone())
+        };
+        for (index, preset) in self.toolbar.presets.iter().enumerate() {
+            let Some(slot) = presets.get(index) else {
+                continue;
+            };
+            preset.provider.load_from_data(&format!(
+                "button.{} {{ background-color: {}; }}",
+                preset.class, slot.color
+            ));
+            preset.button.set_tooltip_text(Some(&format!(
+                "プリセット {} · {} / {:.1}（右クリックで現在の色と太さを保存）",
+                index + 1,
+                slot.color,
+                slot.width
+            )));
+            if slot.color == pen_color {
+                preset.button.add_css_class("selected");
+            } else {
+                preset.button.remove_css_class("selected");
+            }
+        }
+        // The custom swatch shows the colour in use when it is not from the
+        // fixed palettes.
+        let (highlight_color, highlighter) = {
+            let st = self.state.borrow();
+            (
+                st.highlight_color.clone(),
+                st.active_tool == Tool::Highlighter,
+            )
+        };
+        let current = if highlighter {
+            &highlight_color
+        } else {
+            &pen_color
+        };
+        let from_palette = if highlighter {
+            HIGHLIGHT_COLORS.iter().any(|(_, color)| color == current)
+        } else {
+            PEN_COLORS.iter().any(|(_, color)| color == current)
+        };
+        if from_palette || !is_hex_color(current) {
+            self.toolbar
+                .custom_provider
+                .load_from_data("button.sumi-custom-color { background-color: transparent; }");
+        } else {
+            self.toolbar.custom_provider.load_from_data(&format!(
+                "button.sumi-custom-color {{ background-color: {current}; }}"
+            ));
+        }
+    }
+
+    /// Use a preset: its colour and width become the pen, and the pen becomes
+    /// the active tool.
+    fn apply_preset(self: &Rc<Self>, index: usize) {
+        let Some(preset) = self.state.borrow().presets.get(index).cloned() else {
+            return;
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.pen_color = preset.color.clone();
+            st.pen_size = preset.width;
+        }
+        self.canvas.set_pen_size(preset.width);
+        self.canvas.set_color(&preset.color);
+        self.apply_tool(Tool::Pen);
+        self.update_tool_ui();
+        self.refresh_presets();
+        self.persist_tool_settings();
+        self.canvas.area.grab_focus();
+    }
+
+    /// Store the pen in use into a preset slot.
+    fn store_preset(self: &Rc<Self>, index: usize) {
+        let (color, width) = {
+            let st = self.state.borrow();
+            (st.pen_color.clone(), st.pen_size)
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(slot) = st.presets.get_mut(index) else {
+                return;
+            };
+            slot.color = color.clone();
+            slot.width = width;
+        }
+        self.refresh_presets();
+        self.persist_tool_settings();
+        self.toast(&format!(
+            "プリセット {} に {color} / {width:.1} を保存しました",
+            index + 1
+        ));
+    }
+
+    /// Pick a colour the fixed palettes do not offer.
+    fn choose_custom_color(self: &Rc<Self>) {
+        let (highlighter, current) = {
+            let st = self.state.borrow();
+            let highlighter = st.active_tool == Tool::Highlighter;
+            let current = if highlighter {
+                st.highlight_color.clone()
+            } else {
+                st.pen_color.clone()
+            };
+            (highlighter, current)
+        };
+        let initial =
+            gdk::RGBA::parse(&current).unwrap_or_else(|_| gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+        let dialog = gtk::ColorDialog::builder()
+            .title("色を選択")
+            .modal(true)
+            .with_alpha(false)
+            .build();
+        let weak = Rc::downgrade(self);
+        let window = self.window.clone();
+        dialog.choose_rgba(
+            Some(&window),
+            Some(&initial),
+            None::<&gio::Cancellable>,
+            move |result| {
+                let Ok(rgba) = result else {
+                    return;
+                };
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let hex = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    to_byte(rgba.red()),
+                    to_byte(rgba.green()),
+                    to_byte(rgba.blue())
+                );
+                app.choose_color(&hex, highlighter);
+                app.canvas.area.grab_focus();
+            },
+        );
+    }
+
     fn persist_tool_settings(&self) {
         let settings = self.state.borrow().tool_settings();
         if let Err(error) = self.store.borrow().save_tool_settings(&settings) {
@@ -2055,6 +2720,7 @@ impl App {
         };
         self.canvas.set_color(&color);
         self.update_tool_ui();
+        self.persist_tool_settings();
     }
 
     fn activate_tool(self: &Rc<Self>, tool: Tool) {
@@ -2085,6 +2751,8 @@ impl App {
             self.canvas.area.grab_focus();
         }
         self.update_tool_ui();
+        self.refresh_presets();
+        self.persist_tool_settings();
     }
 
     fn update_tool_ui(&self) {
@@ -2149,6 +2817,7 @@ impl App {
         self.state.borrow_mut().adjusting = false;
 
         self.update_palette_ring(tool, &pen_color, &highlight_color);
+        self.refresh_presets();
     }
 
     /// Marks the palette swatch that matches the current colour. With the
@@ -2176,13 +2845,33 @@ impl App {
         }
     }
 
-    fn rename_current(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
-            return;
+    /// Ask for a new title for one note, whether or not it is on screen.
+    fn rename_note(self: &Rc<Self>, id: &str) {
+        let open = self.canvas.note_id().as_deref() == Some(id);
+        let loaded = if open {
+            None
+        } else {
+            match self.store.borrow().load(id) {
+                Ok(note) => Some(note),
+                Err(error) => {
+                    self.toast(&error);
+                    return;
+                }
+            }
         };
+        let current = match &loaded {
+            Some(note) => note.title.clone(),
+            None => self
+                .canvas
+                .note()
+                .map(|note| note.title)
+                .unwrap_or_default(),
+        };
+        let loaded = RefCell::new(loaded);
+
         let dialog = adw::AlertDialog::new(Some("名前を変更"), None);
         let entry = gtk::Entry::new();
-        entry.set_text(&note.title);
+        entry.set_text(&current);
         entry.set_activates_default(true);
         entry.set_margin_top(4);
         entry.set_margin_bottom(4);
@@ -2206,11 +2895,32 @@ impl App {
             } else {
                 text.trim().to_string()
             };
-            app.canvas.set_title(&title);
-            if let Some(note) = app.canvas.note() {
-                app.update_header(&note);
-                app.update_row(&note);
-                app.queue_save(note);
+            match loaded.borrow_mut().take() {
+                // A closed note is retitled on disk; the open one is retitled
+                // through the canvas so unsaved strokes are not thrown away.
+                Some(mut note) => {
+                    note.title = title;
+                    note.updated_at = now_secs();
+                    if let Err(error) = app.store.borrow().save_all(&note) {
+                        app.toast(&error);
+                        return;
+                    }
+                    let meta = note.meta();
+                    {
+                        let mut st = app.state.borrow_mut();
+                        if let Some(existing) = st.metas.iter_mut().find(|m| m.id == meta.id) {
+                            *existing = meta;
+                        }
+                        st.metas
+                            .sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+                    }
+                    app.refresh_list();
+                }
+                None => {
+                    app.canvas.set_title(&title);
+                    app.canvas.with_note(|note| app.update_row(note));
+                    app.mark_dirty();
+                }
             }
             app.canvas.area.grab_focus();
         });
@@ -2221,50 +2931,234 @@ impl App {
         });
     }
 
-    fn delete_current(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
-            return;
+    /// Copy a note with its pages, and its PDF background when it has one.
+    fn duplicate_note(self: &Rc<Self>, id: &str) {
+        self.flush_saves();
+        let source = match self.store.borrow().load(id) {
+            Ok(note) => note,
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
         };
-        let dialog = adw::AlertDialog::new(
-            Some("ノートを削除しますか？"),
-            Some("この操作は取り消せません。"),
-        );
-        dialog.add_response("cancel", "キャンセル");
-        dialog.add_response("delete", "削除");
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        let title = if source.title.trim().is_empty() {
+            "無題のノートのコピー".to_string()
+        } else {
+            format!("{} のコピー", source.title.trim())
+        };
+        let mut copy = Note::new(source.kind, title);
+        copy.page_sizes = source.page_sizes.clone();
+        copy.pages = source.pages.clone();
+        if let Some(name) = source.pdf_file.clone() {
+            let path = self.store.borrow().pdf_path(&name);
+            match self.store.borrow().import_pdf(&copy.id, &path) {
+                Ok(name) => copy.pdf_file = Some(name),
+                Err(error) => {
+                    self.toast(&error);
+                    return;
+                }
+            }
+        }
+        if let Err(error) = self.store.borrow().save_all(&copy) {
+            self.toast(&error);
+            return;
+        }
+        self.state.borrow_mut().metas.insert(0, copy.meta());
+        self.state.borrow_mut().active_id = Some(copy.id.clone());
+        self.open_note(copy);
+        self.toast("ノートを複製しました");
+    }
 
-        let weak = Rc::downgrade(self);
-        let id = note.id.clone();
-        dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response: &str| {
-            if response != "delete" {
-                return;
-            }
-            let Some(app) = weak.upgrade() else { return };
-            if let Err(error) = app.store.borrow().delete(&id) {
-                app.toast(&error);
-                return;
-            }
-            {
-                let mut st = app.state.borrow_mut();
-                st.pending.remove(&id);
-                st.saved_pages.remove(&id);
-                st.metas.retain(|m| m.id != id);
+    /// Drop a note from the sidebar at once and delete its file a few seconds
+    /// later, so the toast that follows can still put it back.
+    fn delete_note(self: &Rc<Self>, id: &str) {
+        if self.canvas.note_id().as_deref() == Some(id) {
+            self.flush_saves();
+            self.remember_view();
+            self.canvas.set_note(None, None);
+        }
+        let title = {
+            let st = self.state.borrow();
+            st.metas
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.title.clone())
+                .unwrap_or_default()
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.pending.remove(id);
+            st.metas.retain(|m| m.id != id);
+            if st.active_id.as_deref() == Some(id) {
                 st.active_id = None;
                 st.active_kind = None;
             }
-            app.canvas.set_note(None, None);
-            app.refresh_list();
-            let next = app.state.borrow().metas.first().map(|m| m.id.clone());
-            if let Some(next) = next {
-                app.select_note(&next);
-            } else {
-                app.show_empty();
+        }
+        self.trash.borrow_mut().push(id.to_string());
+        self.refresh_list();
+
+        if self.canvas.note_id().is_none() {
+            let next = self.state.borrow().metas.first().map(|m| m.id.clone());
+            match next {
+                Some(next) => self.select_note(&next),
+                None => self.show_empty(),
             }
-            app.toast("ノートを削除しました");
+        }
+
+        let label = if title.trim().is_empty() {
+            "無題のノート".to_string()
+        } else {
+            title
+        };
+        let toast = adw::Toast::new(&format!("「{label}」を削除しました"));
+        toast.set_button_label(Some("元に戻す"));
+        toast.set_timeout(6);
+        {
+            let weak = Rc::downgrade(self);
+            let id = id.to_string();
+            toast.connect_button_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.restore_note(&id);
+                }
+            });
+        }
+        self.toast.add_toast(toast);
+
+        let weak = Rc::downgrade(self);
+        let id = id.to_string();
+        glib::timeout_add_seconds_local_once(7, move || {
+            if let Some(app) = weak.upgrade() {
+                app.purge_trash(&id);
+            }
         });
-        dialog.present(Some(&self.window));
+    }
+
+    /// Undo a delete: the file never left the disk, so the list is enough.
+    fn restore_note(self: &Rc<Self>, id: &str) {
+        let restored = {
+            let mut trash = self.trash.borrow_mut();
+            match trash.iter().position(|held| held == id) {
+                Some(index) => {
+                    trash.remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !restored {
+            return;
+        }
+        match self.store.borrow().list() {
+            Ok(metas) => {
+                self.state.borrow_mut().metas = metas;
+                self.refresh_list();
+                self.select_note(id);
+                self.toast("元に戻しました");
+            }
+            Err(error) => self.toast(&error),
+        }
+    }
+
+    /// The grace period is over: take the note out of the store for good.
+    fn purge_trash(self: &Rc<Self>, id: &str) {
+        {
+            let mut trash = self.trash.borrow_mut();
+            match trash.iter().position(|held| held == id) {
+                Some(index) => {
+                    trash.remove(index);
+                }
+                None => return,
+            }
+        }
+        if let Err(error) = self.store.borrow().delete(id) {
+            self.toast(&error);
+            return;
+        }
+        let _ = self.store.borrow().delete_view(id);
+    }
+
+    /// The actions for one sidebar row, opened where it was right-clicked.
+    fn show_note_menu(self: &Rc<Self>, id: &str, row: &gtk::ListBoxRow, x: f64, y: f64) {
+        let popover = gtk::Popover::new();
+        popover.set_parent(row);
+        popover.set_has_arrow(false);
+        popover.connect_closed(|popover| popover.unparent());
+        let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        popover.set_pointing_to(Some(&at));
+
+        let body = gtk::Box::new(Orientation::Vertical, 2);
+        body.add_css_class("sumi-menu");
+        body.set_width_request(190);
+
+        let rename = menu_button("document-edit-symbolic", "名前を変更", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            rename.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.rename_note(&id);
+                }
+            });
+        }
+        body.append(&rename);
+
+        let duplicate = menu_button("edit-copy-symbolic", "複製", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            duplicate.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.duplicate_note(&id);
+                }
+            });
+        }
+        body.append(&duplicate);
+
+        let export = menu_button("document-save-as-symbolic", "PDFに書き出す", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            export.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.export_note(&id);
+                }
+            });
+        }
+        body.append(&export);
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        let delete = menu_button("edit-delete-symbolic", "削除", "");
+        delete.add_css_class("destructive-action");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            delete.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.delete_note(&id);
+                }
+            });
+        }
+        body.append(&delete);
+
+        popover.set_child(Some(&body));
+        popover.popup();
     }
 
     fn toast(&self, message: &str) {
@@ -2368,6 +3262,55 @@ fn safe_file_stem(title: &str) -> String {
     trimmed.chars().take(80).collect()
 }
 
+/// A small choice button in the page menu, marked when it is the current one.
+fn chip(label: &str, active: bool) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("flat");
+    button.add_css_class("sumi-chip");
+    if active {
+        button.add_css_class("active");
+    }
+    button
+}
+
+/// A titled row of chips, with the buttons appended by the caller.
+fn chip_row(title: &str) -> gtk::Box {
+    let row = gtk::Box::new(Orientation::Horizontal, 4);
+    row.set_margin_start(10);
+    row.set_margin_end(10);
+    row.set_margin_top(2);
+    row.set_margin_bottom(2);
+    let label = gtk::Label::new(Some(title));
+    label.add_css_class("menu-item-subtitle");
+    label.set_margin_end(4);
+    row.append(&label);
+    row
+}
+
+/// A menu row whose subtitle states the current setting.
+fn menu_toggle(icon: &str, label: &str, state: &str) -> (gtk::Button, gtk::Label) {
+    let button = gtk::Button::new();
+    button.add_css_class("menu-item");
+    button.set_halign(gtk::Align::Fill);
+
+    let body = gtk::Box::new(Orientation::Horizontal, 10);
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(17);
+    body.append(&image);
+    let text = gtk::Box::new(Orientation::Vertical, 0);
+    let title = gtk::Label::new(Some(label));
+    title.set_xalign(0.0);
+    title.add_css_class("menu-item-title");
+    text.append(&title);
+    let state = gtk::Label::new(Some(state));
+    state.set_xalign(0.0);
+    state.add_css_class("menu-item-subtitle");
+    text.append(&state);
+    body.append(&text);
+    button.set_child(Some(&body));
+    (button, state)
+}
+
 fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("menu-item");
@@ -2393,14 +3336,21 @@ fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     button
 }
 
-fn dirty_page_indices(saved: Option<&[Page]>, pages: &[Page]) -> Vec<usize> {
-    match saved {
-        Some(old) => pages
-            .iter()
-            .enumerate()
-            .filter_map(|(index, page)| (old.get(index) != Some(page)).then_some(index))
-            .collect(),
-        None => (0..pages.len()).collect(),
+/// Whether the eraser takes everything or only highlighter marks.
+fn eraser_mode_state(marker_only: bool) -> &'static str {
+    if marker_only {
+        "マーカーだけ消す"
+    } else {
+        "すべて消す"
+    }
+}
+
+/// How a touch pointer behaves: scroll the note, or draw with the finger.
+fn touch_pan_state(on: bool) -> &'static str {
+    if on {
+        "スクロール（ペンで描く）"
+    } else {
+        "指で描く"
     }
 }
 
@@ -2419,40 +3369,6 @@ fn text_focus(window: &impl IsA<gtk::Window>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Point, Stroke, StrokeTool};
-
-    fn page_with_x(x: f64) -> Page {
-        Page {
-            strokes: vec![Stroke {
-                id: 1,
-                tool: StrokeTool::Pen,
-                color: "#000000".into(),
-                width: 3.0,
-                points: vec![Point { x, y: 1.0, p: 0.5 }],
-                shape: None,
-            }],
-        }
-    }
-
-    #[test]
-    fn only_changed_pages_are_dirty() {
-        let a = page_with_x(1.0);
-        let b = page_with_x(2.0);
-        let c = page_with_x(3.0);
-        assert_eq!(
-            dirty_page_indices(Some(&[a.clone(), b.clone()]), &[a.clone(), c.clone()]),
-            vec![1]
-        );
-        assert_eq!(
-            dirty_page_indices(Some(&[a.clone()]), &[a.clone(), b.clone()]),
-            vec![1]
-        );
-        assert_eq!(
-            dirty_page_indices(None, &[a.clone(), b.clone()]),
-            vec![0, 1]
-        );
-        assert!(dirty_page_indices(Some(&[a.clone(), b.clone()]), &[a]).is_empty());
-    }
 
     #[test]
     fn palette_colour_reaches_the_tools_that_draw() {
