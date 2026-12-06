@@ -99,6 +99,28 @@ impl PenPreset {
     }
 }
 
+/// Where a note was last left: the camera and zoom the note was viewed with.
+/// Stored per note so reopening a long note lands where the writing was.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct SavedView {
+    pub tx: f64,
+    pub ty: f64,
+    pub zoom: f64,
+}
+
+impl SavedView {
+    /// Reject a view that would drop the user somewhere unusable.
+    pub fn sanitized(self) -> Option<Self> {
+        if !self.tx.is_finite() || !self.ty.is_finite() || !self.zoom.is_finite() {
+            return None;
+        }
+        if !(0.15..=4.0).contains(&self.zoom) {
+            return None;
+        }
+        Some(self)
+    }
+}
+
 /// `#rrggbb`, the only colour format the palettes and the store accept.
 pub fn is_hex_color(value: &str) -> bool {
     value.len() == 7 && value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit())
@@ -120,6 +142,9 @@ pub struct ToolSettings {
     pub shape_kind: ShapeKind,
     /// Quick pen presets the user can recall in one tap.
     pub presets: Vec<PenPreset>,
+    /// One-finger touch pans the note instead of drawing, so the pen stays the
+    /// only way to put ink on the page.
+    pub touch_pan: bool,
 }
 
 impl Default for ToolSettings {
@@ -132,6 +157,7 @@ impl Default for ToolSettings {
             pen_color: "#23262b".to_string(),
             highlight_color: "#ffe066".to_string(),
             shape_kind: ShapeKind::Line,
+            touch_pan: false,
             presets: vec![
                 PenPreset {
                     color: "#23262b".to_string(),
@@ -176,6 +202,7 @@ impl ToolSettings {
             },
             tool: self.tool,
             shape_kind: self.shape_kind,
+            touch_pan: self.touch_pan,
             presets,
             pen_size: clamp_size(self.pen_size, PEN_SIZE_RANGE, Self::default().pen_size),
             highlighter_size: clamp_size(

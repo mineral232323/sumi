@@ -14,8 +14,8 @@ use libadwaita::prelude::*;
 
 use crate::canvas::{Canvas, Tool, ViewInfo};
 use crate::model::{
-    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PenPreset, ShapeKind, ToolSettings,
-    ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
+    is_hex_color, now_secs, Note, NoteKind, NoteMeta, PenPreset, SavedView, ShapeKind,
+    ToolSettings, ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::store::Store;
@@ -255,6 +255,8 @@ struct AppState {
     eraser_size: f64,
     shape_kind: ShapeKind,
     presets: Vec<PenPreset>,
+    /// One-finger touch pans instead of drawing.
+    touch_pan: bool,
     /// Ids of notes with unsaved changes.
     pending: HashSet<String>,
     rebuilding: bool,
@@ -283,6 +285,7 @@ impl AppState {
             eraser_size: settings.eraser_size,
             shape_kind: settings.shape_kind,
             presets: settings.presets.clone(),
+            touch_pan: settings.touch_pan,
             pending: HashSet::new(),
             rebuilding: false,
             adjusting: false,
@@ -300,6 +303,7 @@ impl AppState {
             highlight_color: self.highlight_color.clone(),
             shape_kind: self.shape_kind,
             presets: self.presets.clone(),
+            touch_pan: self.touch_pan,
         }
     }
 }
@@ -1155,6 +1159,7 @@ impl App {
             self.window.connect_close_request(move |_| {
                 if let Some(app) = weak.upgrade() {
                     app.flush_saves();
+                    app.remember_view();
                 }
                 glib::Propagation::Proceed
             });
@@ -1632,6 +1637,29 @@ impl App {
         }
         body.append(&fit);
 
+        let touch_pan = {
+            let on = self.state.borrow().touch_pan;
+            let (button, state) =
+                menu_toggle("input-tablet-symbolic", "1本指タッチ", touch_pan_state(on));
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    let on = !app.state.borrow().touch_pan;
+                    app.state.borrow_mut().touch_pan = on;
+                    app.canvas.set_touch_pan(on);
+                    app.persist_tool_settings();
+                    state.set_text(touch_pan_state(on));
+                    app.canvas.area.grab_focus();
+                }
+            });
+            button
+        };
+        body.append(&touch_pan);
+
         body.append(&gtk::Separator::new(Orientation::Horizontal));
 
         let delete = menu_button("edit-delete-symbolic", "削除", "");
@@ -1805,6 +1833,9 @@ impl App {
     }
 
     fn open_note(self: &Rc<Self>, note: Note) {
+        // Whatever the note on screen was showing is about to be replaced, so
+        // store its camera first; this covers every way a note is opened.
+        self.remember_view();
         let pdf = if note.kind == NoteKind::Pdf {
             note.pdf_file.as_ref().and_then(|name| {
                 let path = self.store.borrow().pdf_path(name);
@@ -1823,6 +1854,10 @@ impl App {
             st.active_kind = Some(note.kind);
         }
         self.canvas.set_note(Some(note.clone()), pdf);
+        // Land where the note was left, and only fit when it has no view yet.
+        if let Some(view) = self.store.borrow().load_view(&note.id) {
+            self.canvas.set_view_camera(view.tx, view.ty, view.zoom);
+        }
         self.update_header(&note);
         self.update_view(self.canvas.view_info());
         self.stack.set_visible_child_name("canvas");
@@ -1998,6 +2033,19 @@ impl App {
         self.note_list.unselect_all();
     }
 
+    /// Store where the open note is being viewed, so reopening it lands on the
+    /// same spot instead of jumping back to the start.
+    fn remember_view(&self) {
+        let Some(id) = self.canvas.note_id() else {
+            return;
+        };
+        let (tx, ty, zoom) = self.canvas.view_camera();
+        let view = SavedView { tx, ty, zoom };
+        if let Err(error) = self.store.borrow().save_view(&id, &view) {
+            eprintln!("[sumi:settings] {error}");
+        }
+    }
+
     /// Remember that the open note has unsaved changes, and (re)start the
     /// debounce so a burst of strokes is written as one save.
     fn mark_dirty(self: &Rc<Self>) {
@@ -2168,6 +2216,7 @@ impl App {
         self.canvas.set_pen_size(settings.pen_size);
         self.canvas.set_highlighter_size(settings.highlighter_size);
         self.canvas.set_eraser_size(settings.eraser_size);
+        self.canvas.set_touch_pan(settings.touch_pan);
         self.activate_tool(settings.tool);
         self.canvas.set_shape_kind(settings.shape_kind);
         self.update_tool_ui();
@@ -2535,6 +2584,7 @@ impl App {
                 app.toast(&error);
                 return;
             }
+            let _ = app.store.borrow().delete_view(&id);
             {
                 let mut st = app.state.borrow_mut();
                 st.pending.remove(&id);
@@ -2656,6 +2706,30 @@ fn safe_file_stem(title: &str) -> String {
     trimmed.chars().take(80).collect()
 }
 
+/// A menu row whose subtitle states the current setting.
+fn menu_toggle(icon: &str, label: &str, state: &str) -> (gtk::Button, gtk::Label) {
+    let button = gtk::Button::new();
+    button.add_css_class("menu-item");
+    button.set_halign(gtk::Align::Fill);
+
+    let body = gtk::Box::new(Orientation::Horizontal, 10);
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(17);
+    body.append(&image);
+    let text = gtk::Box::new(Orientation::Vertical, 0);
+    let title = gtk::Label::new(Some(label));
+    title.set_xalign(0.0);
+    title.add_css_class("menu-item-title");
+    text.append(&title);
+    let state = gtk::Label::new(Some(state));
+    state.set_xalign(0.0);
+    state.add_css_class("menu-item-subtitle");
+    text.append(&state);
+    body.append(&text);
+    button.set_child(Some(&body));
+    (button, state)
+}
+
 fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("menu-item");
@@ -2679,6 +2753,15 @@ fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     body.append(&text);
     button.set_child(Some(&body));
     button
+}
+
+/// How a touch pointer behaves: scroll the note, or draw with the finger.
+fn touch_pan_state(on: bool) -> &'static str {
+    if on {
+        "スクロール（ペンで描く）"
+    } else {
+        "指で描く"
+    }
 }
 
 fn text_focus(window: &impl IsA<gtk::Window>) -> bool {

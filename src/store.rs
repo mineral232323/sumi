@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::model::{Note, NoteKind, NoteMeta, Page, ToolSettings};
+use crate::model::{Note, NoteKind, NoteMeta, Page, SavedView, ToolSettings};
 
 pub struct Store {
     conn: Connection,
@@ -69,6 +69,44 @@ impl Store {
             .and_then(|json| serde_json::from_str::<ToolSettings>(&json).ok())
             .unwrap_or_default()
             .sanitized()
+    }
+
+    /// Where the note was left: camera and zoom, or `None` when it has never
+    /// been closed.
+    pub fn load_view(&self, note_id: &str) -> Option<SavedView> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [format!("view:{note_id}")],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        serde_json::from_str::<SavedView>(&json).ok()?.sanitized()
+    }
+
+    pub fn save_view(&self, note_id: &str, view: &SavedView) -> Result<(), String> {
+        let json = serde_json::to_string(view).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("view:{note_id}"), json],
+            )
+            .map_err(|e| format!("表示位置を保存できません: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_view(&self, note_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [format!("view:{note_id}")],
+            )
+            .map_err(|e| format!("表示位置を削除できません: {e}"))?;
+        Ok(())
     }
 
     pub fn save_tool_settings(&self, settings: &ToolSettings) -> Result<(), String> {
@@ -315,7 +353,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::{
-        PenPreset, Point, ShapeKind, Stroke, StrokeTool, Tool, HIGHLIGHTER_SIZE_RANGE,
+        PenPreset, Point, SavedView, ShapeKind, Stroke, StrokeTool, Tool, HIGHLIGHTER_SIZE_RANGE,
         PEN_SIZE_RANGE,
     };
 
@@ -380,6 +418,44 @@ mod tests {
     }
 
     #[test]
+    fn remembers_where_each_note_was_left() {
+        let (store, dir) = temp_store();
+        let note = test_note();
+        store.save_all(&note).unwrap();
+        assert_eq!(store.load_view(&note.id), None);
+
+        let view = SavedView {
+            tx: -120.5,
+            ty: 48.25,
+            zoom: 1.75,
+        };
+        store.save_view(&note.id, &view).unwrap();
+        assert_eq!(store.load_view(&note.id), Some(view));
+
+        // Another note keeps its own spot.
+        assert_eq!(store.load_view("other-note"), None);
+
+        // A nonsensical view is ignored instead of dropping the user into it.
+        store
+            .conn
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = ?2",
+                params![
+                    "{\"tx\":0.0,\"ty\":0.0,\"zoom\":900.0}",
+                    format!("view:{}", note.id)
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.load_view(&note.id), None);
+
+        store.save_view(&note.id, &view).unwrap();
+        store.delete_view(&note.id).unwrap();
+        assert_eq!(store.load_view(&note.id), None);
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stores_tool_settings_globally() {
         let (store, dir) = temp_store();
         assert_eq!(store.load_tool_settings(), ToolSettings::default());
@@ -392,6 +468,7 @@ mod tests {
             pen_color: "#2e9e6b".to_string(),
             highlight_color: "#9bd7ff".to_string(),
             shape_kind: ShapeKind::Ellipse,
+            touch_pan: true,
             presets: vec![
                 PenPreset {
                     color: "#1f2933".to_string(),

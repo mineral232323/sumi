@@ -275,6 +275,8 @@ struct State {
     space_down: bool,
     pinching: bool,
     touch_suppressed: bool,
+    /// One finger on the touchscreen pans instead of drawing.
+    touch_pan: bool,
 
     /// Temporary tool selected by a stylus barrel button or the eraser tip.
     stylus_tool: Option<Tool>,
@@ -344,6 +346,7 @@ impl State {
             space_down: false,
             pinching: false,
             touch_suppressed: false,
+            touch_pan: false,
             stylus_tool: None,
             stylus_buttons: Vec::new(),
             undo: Vec::new(),
@@ -945,6 +948,20 @@ impl Canvas {
                 if let Some(area) = area_w.upgrade() {
                     area.grab_focus();
                     if source == Some(gdk::InputSource::Touchscreen) {
+                        let pans = state.borrow().touch_pan;
+                        if pans {
+                            // A finger scrolls the page instead of drawing, so
+                            // resting a hand on the screen cannot leave ink.
+                            let mut s = state.borrow_mut();
+                            s.interaction = Interaction::Pan {
+                                start: (x, y),
+                                camera: s.camera,
+                            };
+                            s.cursor = None;
+                            drop(s);
+                            area.queue_draw();
+                            return;
+                        }
                         // Let GestureZoom own touch sequences. Denying the drag
                         // here may synchronously emit drag-end, so the canvas
                         // state must not be borrowed yet.
@@ -1447,6 +1464,26 @@ impl Canvas {
             notify_changed(&self.state);
         }
         changed
+    }
+
+    /// Whether one-finger touch pans the note instead of drawing.
+    pub fn set_touch_pan(&self, on: bool) {
+        self.state.borrow_mut().touch_pan = on;
+    }
+
+    /// The camera and zoom the note is viewed with, for remembering the spot.
+    pub fn view_camera(&self) -> (f64, f64, f64) {
+        let s = self.state.borrow();
+        (s.camera.tx, s.camera.ty, s.camera.zoom)
+    }
+
+    /// Put the camera back where it was, without re-fitting the note.
+    pub fn set_view_camera(&self, tx: f64, ty: f64, zoom: f64) {
+        let mut s = self.state.borrow_mut();
+        s.camera = Camera { tx, ty, zoom };
+        s.needs_fit = false;
+        s.damage = None;
+        s.cache_dirty = true;
     }
 
     pub fn set_tool(&self, tool: Tool) {
