@@ -349,6 +349,9 @@ struct App {
     state: RefCell<AppState>,
     /// Pending autosave, cancelled and restarted on every change.
     autosave: Cell<Option<glib::SourceId>>,
+    /// Notes dropped from the sidebar whose files are still on disk, so the
+    /// toast can put them back.
+    trash: RefCell<Vec<String>>,
 }
 
 pub fn build(application: &adw::Application) {
@@ -573,6 +576,7 @@ pub fn build(application: &adw::Application) {
         store: RefCell::new(store),
         state: RefCell::new(AppState::new(stored_settings)),
         autosave: Cell::new(None),
+        trash: RefCell::new(Vec::new()),
     });
 
     app.wire();
@@ -1197,6 +1201,19 @@ impl App {
         self.build_content_menu();
         self.build_empty_page();
 
+        // The sidebar speaks in relative times, so keep them moving while the
+        // window stays open rather than only on the next edit.
+        {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_seconds_local(30, move || {
+                let Some(app) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                app.refresh_times();
+                glib::ControlFlow::Continue
+            });
+        }
+
         // Window close saves pending changes.
         {
             let weak = Rc::downgrade(self);
@@ -1667,7 +1684,9 @@ impl App {
                     pop.popdown();
                 }
                 if let Some(app) = weak.upgrade() {
-                    app.rename_current();
+                    if let Some(id) = app.canvas.note_id() {
+                        app.rename_note(&id);
+                    }
                 }
             });
         }
@@ -1749,7 +1768,9 @@ impl App {
                     pop.popdown();
                 }
                 if let Some(app) = weak.upgrade() {
-                    app.delete_current();
+                    if let Some(id) = app.canvas.note_id() {
+                        app.delete_note(&id);
+                    }
                 }
             });
         }
@@ -1868,6 +1889,22 @@ impl App {
         for meta in &shown {
             let (row, title, subtitle) = build_note_row(meta);
             self.note_list.append(&row);
+            // Right-clicking a row offers the actions for that note, whether or
+            // not it is the one on screen.
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            {
+                let weak = Rc::downgrade(self);
+                let row = row.clone();
+                let id = meta.id.clone();
+                right.connect_pressed(move |gesture, _, x, y| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    if let Some(app) = weak.upgrade() {
+                        app.show_note_menu(&id, &row, x, y);
+                    }
+                });
+            }
+            row.add_controller(right);
             self.state
                 .borrow_mut()
                 .rows
@@ -2039,9 +2076,24 @@ impl App {
     }
 
     fn export_pdf(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
+        if let Some(note) = self.canvas.note() {
+            self.export_note_pdf(note);
+        }
+    }
+
+    /// Write out one note, open or not.
+    fn export_note(self: &Rc<Self>, id: &str) {
+        if self.canvas.note_id().as_deref() == Some(id) {
+            self.export_pdf();
             return;
-        };
+        }
+        match self.store.borrow().load(id) {
+            Ok(note) => self.export_note_pdf(note),
+            Err(error) => self.toast(&error),
+        }
+    }
+
+    fn export_note_pdf(self: &Rc<Self>, note: Note) {
         let dialog = gtk::FileDialog::builder()
             .title("PDFに書き出す")
             .modal(true)
@@ -2302,6 +2354,27 @@ impl App {
         self.state.borrow_mut().pending.insert(id);
         self.refresh_save_state();
         self.schedule_autosave();
+        // update_row reordered the metas; the rows follow here so the sidebar
+        // looks the same way the next launch will.
+        self.refresh_list();
+    }
+
+    /// Redraw the relative times in the sidebar without touching the rows.
+    fn refresh_times(&self) {
+        let times: Vec<(String, String)> = {
+            let st = self.state.borrow();
+            st.displayed
+                .iter()
+                .filter_map(|id| st.metas.iter().find(|m| &m.id == id))
+                .map(|meta| (meta.id.clone(), subtitle_text(meta)))
+                .collect()
+        };
+        let st = self.state.borrow();
+        for (id, text) in times {
+            if let Some(row) = st.rows.get(&id) {
+                row.subtitle.set_text(&text);
+            }
+        }
     }
 
     /// Save a few seconds after the writing stops.
@@ -2445,6 +2518,10 @@ impl App {
             if let Some(existing) = st.metas.iter_mut().find(|m| m.id == meta.id) {
                 *existing = meta.clone();
             }
+            // The sidebar shows the most recently written note first, so a note
+            // that was just touched climbs to the top of the list.
+            st.metas
+                .sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
             if let Some(row) = st.rows.get(&meta.id) {
                 let title = if meta.title.trim().is_empty() {
                     "無題のノート".to_string()
@@ -2768,13 +2845,33 @@ impl App {
         }
     }
 
-    fn rename_current(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
-            return;
+    /// Ask for a new title for one note, whether or not it is on screen.
+    fn rename_note(self: &Rc<Self>, id: &str) {
+        let open = self.canvas.note_id().as_deref() == Some(id);
+        let loaded = if open {
+            None
+        } else {
+            match self.store.borrow().load(id) {
+                Ok(note) => Some(note),
+                Err(error) => {
+                    self.toast(&error);
+                    return;
+                }
+            }
         };
+        let current = match &loaded {
+            Some(note) => note.title.clone(),
+            None => self
+                .canvas
+                .note()
+                .map(|note| note.title)
+                .unwrap_or_default(),
+        };
+        let loaded = RefCell::new(loaded);
+
         let dialog = adw::AlertDialog::new(Some("名前を変更"), None);
         let entry = gtk::Entry::new();
-        entry.set_text(&note.title);
+        entry.set_text(&current);
         entry.set_activates_default(true);
         entry.set_margin_top(4);
         entry.set_margin_bottom(4);
@@ -2798,9 +2895,33 @@ impl App {
             } else {
                 text.trim().to_string()
             };
-            app.canvas.set_title(&title);
-            app.canvas.with_note(|note| app.update_row(note));
-            app.mark_dirty();
+            match loaded.borrow_mut().take() {
+                // A closed note is retitled on disk; the open one is retitled
+                // through the canvas so unsaved strokes are not thrown away.
+                Some(mut note) => {
+                    note.title = title;
+                    note.updated_at = now_secs();
+                    if let Err(error) = app.store.borrow().save_all(&note) {
+                        app.toast(&error);
+                        return;
+                    }
+                    let meta = note.meta();
+                    {
+                        let mut st = app.state.borrow_mut();
+                        if let Some(existing) = st.metas.iter_mut().find(|m| m.id == meta.id) {
+                            *existing = meta;
+                        }
+                        st.metas
+                            .sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+                    }
+                    app.refresh_list();
+                }
+                None => {
+                    app.canvas.set_title(&title);
+                    app.canvas.with_note(|note| app.update_row(note));
+                    app.mark_dirty();
+                }
+            }
             app.canvas.area.grab_focus();
         });
         dialog.present(Some(&self.window));
@@ -2810,50 +2931,234 @@ impl App {
         });
     }
 
-    fn delete_current(self: &Rc<Self>) {
-        let Some(note) = self.canvas.note() else {
-            return;
+    /// Copy a note with its pages, and its PDF background when it has one.
+    fn duplicate_note(self: &Rc<Self>, id: &str) {
+        self.flush_saves();
+        let source = match self.store.borrow().load(id) {
+            Ok(note) => note,
+            Err(error) => {
+                self.toast(&error);
+                return;
+            }
         };
-        let dialog = adw::AlertDialog::new(
-            Some("ノートを削除しますか？"),
-            Some("この操作は取り消せません。"),
-        );
-        dialog.add_response("cancel", "キャンセル");
-        dialog.add_response("delete", "削除");
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        let title = if source.title.trim().is_empty() {
+            "無題のノートのコピー".to_string()
+        } else {
+            format!("{} のコピー", source.title.trim())
+        };
+        let mut copy = Note::new(source.kind, title);
+        copy.page_sizes = source.page_sizes.clone();
+        copy.pages = source.pages.clone();
+        if let Some(name) = source.pdf_file.clone() {
+            let path = self.store.borrow().pdf_path(&name);
+            match self.store.borrow().import_pdf(&copy.id, &path) {
+                Ok(name) => copy.pdf_file = Some(name),
+                Err(error) => {
+                    self.toast(&error);
+                    return;
+                }
+            }
+        }
+        if let Err(error) = self.store.borrow().save_all(&copy) {
+            self.toast(&error);
+            return;
+        }
+        self.state.borrow_mut().metas.insert(0, copy.meta());
+        self.state.borrow_mut().active_id = Some(copy.id.clone());
+        self.open_note(copy);
+        self.toast("ノートを複製しました");
+    }
 
-        let weak = Rc::downgrade(self);
-        let id = note.id.clone();
-        dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response: &str| {
-            if response != "delete" {
-                return;
-            }
-            let Some(app) = weak.upgrade() else { return };
-            if let Err(error) = app.store.borrow().delete(&id) {
-                app.toast(&error);
-                return;
-            }
-            let _ = app.store.borrow().delete_view(&id);
-            {
-                let mut st = app.state.borrow_mut();
-                st.pending.remove(&id);
-                st.metas.retain(|m| m.id != id);
+    /// Drop a note from the sidebar at once and delete its file a few seconds
+    /// later, so the toast that follows can still put it back.
+    fn delete_note(self: &Rc<Self>, id: &str) {
+        if self.canvas.note_id().as_deref() == Some(id) {
+            self.flush_saves();
+            self.remember_view();
+            self.canvas.set_note(None, None);
+        }
+        let title = {
+            let st = self.state.borrow();
+            st.metas
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.title.clone())
+                .unwrap_or_default()
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.pending.remove(id);
+            st.metas.retain(|m| m.id != id);
+            if st.active_id.as_deref() == Some(id) {
                 st.active_id = None;
                 st.active_kind = None;
             }
-            app.canvas.set_note(None, None);
-            app.refresh_list();
-            let next = app.state.borrow().metas.first().map(|m| m.id.clone());
-            if let Some(next) = next {
-                app.select_note(&next);
-            } else {
-                app.show_empty();
+        }
+        self.trash.borrow_mut().push(id.to_string());
+        self.refresh_list();
+
+        if self.canvas.note_id().is_none() {
+            let next = self.state.borrow().metas.first().map(|m| m.id.clone());
+            match next {
+                Some(next) => self.select_note(&next),
+                None => self.show_empty(),
             }
-            app.toast("ノートを削除しました");
+        }
+
+        let label = if title.trim().is_empty() {
+            "無題のノート".to_string()
+        } else {
+            title
+        };
+        let toast = adw::Toast::new(&format!("「{label}」を削除しました"));
+        toast.set_button_label(Some("元に戻す"));
+        toast.set_timeout(6);
+        {
+            let weak = Rc::downgrade(self);
+            let id = id.to_string();
+            toast.connect_button_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.restore_note(&id);
+                }
+            });
+        }
+        self.toast.add_toast(toast);
+
+        let weak = Rc::downgrade(self);
+        let id = id.to_string();
+        glib::timeout_add_seconds_local_once(7, move || {
+            if let Some(app) = weak.upgrade() {
+                app.purge_trash(&id);
+            }
         });
-        dialog.present(Some(&self.window));
+    }
+
+    /// Undo a delete: the file never left the disk, so the list is enough.
+    fn restore_note(self: &Rc<Self>, id: &str) {
+        let restored = {
+            let mut trash = self.trash.borrow_mut();
+            match trash.iter().position(|held| held == id) {
+                Some(index) => {
+                    trash.remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !restored {
+            return;
+        }
+        match self.store.borrow().list() {
+            Ok(metas) => {
+                self.state.borrow_mut().metas = metas;
+                self.refresh_list();
+                self.select_note(id);
+                self.toast("元に戻しました");
+            }
+            Err(error) => self.toast(&error),
+        }
+    }
+
+    /// The grace period is over: take the note out of the store for good.
+    fn purge_trash(self: &Rc<Self>, id: &str) {
+        {
+            let mut trash = self.trash.borrow_mut();
+            match trash.iter().position(|held| held == id) {
+                Some(index) => {
+                    trash.remove(index);
+                }
+                None => return,
+            }
+        }
+        if let Err(error) = self.store.borrow().delete(id) {
+            self.toast(&error);
+            return;
+        }
+        let _ = self.store.borrow().delete_view(id);
+    }
+
+    /// The actions for one sidebar row, opened where it was right-clicked.
+    fn show_note_menu(self: &Rc<Self>, id: &str, row: &gtk::ListBoxRow, x: f64, y: f64) {
+        let popover = gtk::Popover::new();
+        popover.set_parent(row);
+        popover.set_has_arrow(false);
+        popover.connect_closed(|popover| popover.unparent());
+        let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        popover.set_pointing_to(Some(&at));
+
+        let body = gtk::Box::new(Orientation::Vertical, 2);
+        body.add_css_class("sumi-menu");
+        body.set_width_request(190);
+
+        let rename = menu_button("document-edit-symbolic", "名前を変更", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            rename.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.rename_note(&id);
+                }
+            });
+        }
+        body.append(&rename);
+
+        let duplicate = menu_button("edit-copy-symbolic", "複製", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            duplicate.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.duplicate_note(&id);
+                }
+            });
+        }
+        body.append(&duplicate);
+
+        let export = menu_button("document-save-as-symbolic", "PDFに書き出す", "");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            export.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.export_note(&id);
+                }
+            });
+        }
+        body.append(&export);
+
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+
+        let delete = menu_button("edit-delete-symbolic", "削除", "");
+        delete.add_css_class("destructive-action");
+        {
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let id = id.to_string();
+            delete.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.delete_note(&id);
+                }
+            });
+        }
+        body.append(&delete);
+
+        popover.set_child(Some(&body));
+        popover.popup();
     }
 
     fn toast(&self, message: &str) {
