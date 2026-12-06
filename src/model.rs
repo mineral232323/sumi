@@ -140,6 +140,10 @@ pub struct ToolSettings {
     pub pen_color: String,
     pub highlight_color: String,
     pub shape_kind: ShapeKind,
+    /// Whether the shape tool fills the shapes it draws.
+    pub shape_filled: bool,
+    /// Whether the eraser takes highlighter marks only.
+    pub eraser_marker_only: bool,
     /// Quick pen presets the user can recall in one tap.
     pub presets: Vec<PenPreset>,
     /// One-finger touch pans the note instead of drawing, so the pen stays the
@@ -157,6 +161,8 @@ impl Default for ToolSettings {
             pen_color: "#23262b".to_string(),
             highlight_color: "#ffe066".to_string(),
             shape_kind: ShapeKind::Line,
+            shape_filled: false,
+            eraser_marker_only: false,
             touch_pan: false,
             presets: vec![
                 PenPreset {
@@ -202,6 +208,8 @@ impl ToolSettings {
             },
             tool: self.tool,
             shape_kind: self.shape_kind,
+            shape_filled: self.shape_filled,
+            eraser_marker_only: self.eraser_marker_only,
             touch_pan: self.touch_pan,
             presets,
             pen_size: clamp_size(self.pen_size, PEN_SIZE_RANGE, Self::default().pen_size),
@@ -242,14 +250,16 @@ pub enum ShapeKind {
     Rect,
     Ellipse,
     Triangle,
+    Arrow,
 }
 
 impl ShapeKind {
-    pub const ALL: [ShapeKind; 4] = [
+    pub const ALL: [ShapeKind; 5] = [
         ShapeKind::Line,
         ShapeKind::Rect,
         ShapeKind::Ellipse,
         ShapeKind::Triangle,
+        ShapeKind::Arrow,
     ];
 
     pub fn icon(self) -> &'static str {
@@ -258,6 +268,7 @@ impl ShapeKind {
             Self::Rect => "sumi-rect-symbolic",
             Self::Ellipse => "sumi-ellipse-symbolic",
             Self::Triangle => "sumi-triangle-symbolic",
+            Self::Arrow => "sumi-arrow-symbolic",
         }
     }
 
@@ -267,6 +278,7 @@ impl ShapeKind {
             Self::Rect => "四角形",
             Self::Ellipse => "円",
             Self::Triangle => "三角形",
+            Self::Arrow => "矢印",
         }
     }
 }
@@ -294,6 +306,9 @@ pub struct Stroke {
     /// Set when the stroke is a geometric shape instead of handwriting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeKind>,
+    /// Shapes drawn with their inside filled in a wash of the ink colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled: bool,
 }
 
 /// The printed paper a page imitates.

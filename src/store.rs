@@ -383,6 +383,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         note.add_page();
         note
@@ -410,6 +411,7 @@ mod tests {
                 p: 0.5,
             }],
             shape: None,
+            filled: false,
         });
         store.save(&changed, &[1]).unwrap();
         let loaded = store.load(&note.id).unwrap();
@@ -469,6 +471,8 @@ mod tests {
             pen_color: "#2e9e6b".to_string(),
             highlight_color: "#9bd7ff".to_string(),
             shape_kind: ShapeKind::Ellipse,
+            shape_filled: true,
+            eraser_marker_only: true,
             touch_pan: true,
             presets: vec![
                 PenPreset {
@@ -551,6 +555,7 @@ mod tests {
                 },
             ],
             shape: Some(ShapeKind::Rect),
+            filled: false,
         });
         store.save_all(&note).unwrap();
         let loaded = store.load(&note.id).unwrap();

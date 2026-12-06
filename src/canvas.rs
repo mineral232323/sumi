@@ -217,9 +217,11 @@ enum Interaction {
     },
     Select {
         page: usize,
-        start: (f64, f64),
         current: (f64, f64),
         additive: bool,
+        /// The freehand path of the lasso: the area it encloses is what gets
+        /// selected.
+        path: Vec<(f64, f64)>,
     },
     Shape {
         page: usize,
@@ -332,6 +334,12 @@ struct State {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
+    /// Whether the shape tool fills what it draws.
+    shape_filled: bool,
+    /// Whether the eraser only takes highlighter strokes.
+    eraser_marker_only: bool,
+    /// Shift held: shapes snap to squares, circles and 45 degree lines.
+    shift_down: bool,
 
     interaction: Interaction,
     cursor: Option<(f64, f64)>,
@@ -411,6 +419,9 @@ impl State {
             highlighter_size: 20.0,
             eraser_size: 26.0,
             shape_kind: ShapeKind::Line,
+            shape_filled: false,
+            eraser_marker_only: false,
+            shift_down: false,
             interaction: Interaction::None,
             cursor: None,
             space_down: false,
@@ -2017,6 +2028,20 @@ impl Canvas {
         self.state.borrow_mut().shape_kind = kind;
     }
 
+    pub fn set_shape_filled(&self, on: bool) {
+        self.state.borrow_mut().shape_filled = on;
+    }
+
+    /// Make the eraser leave pen ink alone and only take highlighter marks.
+    pub fn set_eraser_marker_only(&self, on: bool) {
+        let mut s = self.state.borrow_mut();
+        s.eraser_marker_only = on;
+    }
+
+    pub fn set_shift_down(&self, down: bool) {
+        self.state.borrow_mut().shift_down = down;
+    }
+
     pub fn set_space_down(&self, down: bool) {
         self.state.borrow_mut().space_down = down;
     }
@@ -2533,6 +2558,7 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
                     p: pressure,
                 }],
                 shape: None,
+                filled: false,
             };
             s.interaction = Interaction::Stroke { page, stroke };
         }
@@ -2617,9 +2643,9 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
                     }
                     s.interaction = Interaction::Select {
                         page,
-                        start: (wx, wy),
                         current: (wx, wy),
                         additive,
+                        path: vec![(wx, wy)],
                     };
                 }
             }
@@ -2661,9 +2687,9 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 &s.bounds_cache,
                 &s.bounds_dirty,
                 page,
-                wx,
-                wy,
+                (wx, wy),
                 radius,
+                s.eraser_marker_only,
             );
             for index in new_hits {
                 if !hit.contains(&index) {
@@ -2671,16 +2697,35 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                 }
             }
         }
-        Interaction::Select { current, .. } => {
+        Interaction::Select { current, path, .. } => {
             *current = (wx, wy);
+            // Only keep points that add shape to the lasso, so a slow drag does
+            // not fill it with thousands of near-identical vertices.
+            let coarse = 2.0 / s.camera.zoom;
+            let far = path
+                .last()
+                .map(|last| (wx - last.0).hypot(wy - last.1) > coarse)
+                .unwrap_or(true);
+            if far {
+                path.push((wx, wy));
+            }
         }
-        Interaction::Shape { page, current, .. } => {
+        Interaction::Shape {
+            page,
+            start,
+            current,
+        } => {
             let Some(note) = &s.note else {
                 return;
             };
             // The preview lives in the overlay, so the cached scene stays valid
             // and the whole canvas does not have to be redrawn per motion event.
-            *current = note.clamp_to_page(&s.layout, *page, wx, wy);
+            let (cx, cy) = note.clamp_to_page(&s.layout, *page, wx, wy);
+            *current = if s.shift_down {
+                snap_shape_point(s.shape_kind, *start, (cx, cy))
+            } else {
+                (cx, cy)
+            };
         }
         Interaction::MoveSelection {
             page,
@@ -2882,6 +2927,7 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     },
                 ],
                 shape: Some(s.shape_kind),
+                filled: s.shape_filled,
             };
             let Some(note) = &mut s.note else {
                 return false;
@@ -2906,12 +2952,13 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
         }
         Interaction::Select {
             page,
-            start,
-            current,
             additive,
+            path,
+            ..
         } => {
-            let rect = rect_from_points(start, current);
+            let path = path.clone();
             let threshold = 3.0 / s.camera.zoom;
+            let rect = lasso_bounds(&path);
             if rect.w >= threshold || rect.h >= threshold {
                 let ids: Vec<u64> = {
                     let Some(note) = &s.note else {
@@ -2923,7 +2970,7 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     page_data
                         .strokes
                         .iter()
-                        .filter(|stroke| stroke_intersects_rect(stroke, rect))
+                        .filter(|stroke| lasso_hits(stroke, &path))
                         .map(|stroke| stroke.id)
                         .collect()
                 };
@@ -2983,9 +3030,9 @@ fn erase_hits_cached(
     cache: &RefCell<HashMap<u64, Option<Rect>>>,
     dirty: &Cell<bool>,
     page: usize,
-    x: f64,
-    y: f64,
+    at: (f64, f64),
     radius: f64,
+    marker_only: bool,
 ) -> Vec<usize> {
     let Some(strokes) = note.and_then(|n| n.pages.get(page)) else {
         return Vec::new();
@@ -2996,8 +3043,11 @@ fn erase_hits_cached(
     }
     let mut hits = Vec::new();
     for (index, stroke) in strokes.strokes.iter().enumerate() {
+        if marker_only && stroke.tool != StrokeTool::Highlighter {
+            continue;
+        }
         let bounds = bounds_cached(cache, stroke);
-        if stroke_hit_with_bounds(stroke, bounds, x, y, radius + stroke.width * 0.5) {
+        if stroke_hit_with_bounds(stroke, bounds, at.0, at.1, radius + stroke.width * 0.5) {
             hits.push(index);
         }
     }
@@ -3073,15 +3123,6 @@ fn segment_dist2(x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) -> f64 {
     let px = x1 + t * dx;
     let py = y1 + t * dy;
     (x - px).powi(2) + (y - py).powi(2)
-}
-
-fn rect_from_points(a: (f64, f64), b: (f64, f64)) -> Rect {
-    Rect {
-        x: a.0.min(b.0),
-        y: a.1.min(b.1),
-        w: (a.0 - b.0).abs(),
-        h: (a.1 - b.1).abs(),
-    }
 }
 
 fn stroke_bounds(stroke: &Stroke) -> Option<Rect> {
@@ -4004,9 +4045,9 @@ impl State {
             &self.bounds_cache,
             &self.bounds_dirty,
             page,
-            x,
-            y,
+            (x, y),
             radius,
+            self.eraser_marker_only,
         )
     }
 
@@ -4120,6 +4161,7 @@ impl State {
                         },
                     ],
                     shape: Some(self.shape_kind),
+                    filled: self.shape_filled,
                 };
                 Some((*page, LiveItem::Stroke(stroke)))
             }
@@ -4280,21 +4322,18 @@ impl State {
             ctx.set_dash(&[], 0.0);
         }
 
-        if let Interaction::Select { start, current, .. } = &self.interaction {
-            let rect = rect_from_points(*start, *current);
-            let sx = rect.x * zoom + tx;
-            let sy = rect.y * zoom + ty;
-            let sw = rect.w * zoom;
-            let sh = rect.h * zoom;
-            ctx.set_source_rgba(0.20, 0.48, 0.95, 0.09);
-            ctx.rectangle(sx, sy, sw, sh);
-            let _ = ctx.fill();
-            ctx.set_source_rgba(0.20, 0.48, 0.95, 0.9);
-            ctx.set_line_width(1.2);
-            ctx.set_dash(&[5.0, 4.0], 0.0);
-            ctx.rectangle(sx, sy, sw, sh);
-            let _ = ctx.stroke();
-            ctx.set_dash(&[], 0.0);
+        if let Interaction::Select { path, .. } = &self.interaction {
+            if path.len() > 1 {
+                ctx.set_source_rgba(0.20, 0.48, 0.95, 0.09);
+                append_lasso_path(ctx, path, zoom, tx, ty);
+                let _ = ctx.fill();
+                ctx.set_source_rgba(0.20, 0.48, 0.95, 0.9);
+                ctx.set_line_width(1.2);
+                ctx.set_dash(&[5.0, 4.0], 0.0);
+                append_lasso_path(ctx, path, zoom, tx, ty);
+                let _ = ctx.stroke();
+                ctx.set_dash(&[], 0.0);
+            }
         }
 
         // Cursor.
@@ -4358,6 +4397,23 @@ fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: boo
     ctx.set_line_join(cairo::LineJoin::Round);
 }
 
+/// Paint the inside of a filled shape with a wash of its own colour, leaving
+/// the outline to be drawn on top by the caller.
+fn fill_shape_wash(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool) -> bool {
+    if stroke.shape.is_none() || !stroke.filled {
+        return false;
+    }
+    let (r, g, b) = hex_to_cairo(&stroke.color);
+    let (r, g, b) = if dark_canvas {
+        ink_on_dark_canvas(r, g, b)
+    } else {
+        (r, g, b)
+    };
+    ctx.set_source_rgba(r, g, b, 0.22 * alpha);
+    let _ = ctx.fill_preserve();
+    true
+}
+
 /// Paint a built path. A pressure-varying stroke stores its filled outline, so
 /// it is filled rather than stroked.
 fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_canvas: bool) {
@@ -4366,9 +4422,15 @@ fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_ca
     ctx.append_path(path);
     if pressure_varies(stroke) {
         let _ = ctx.fill();
-    } else {
-        let _ = ctx.stroke();
+        return;
     }
+    if fill_shape_wash(ctx, stroke, alpha, dark_canvas) {
+        // The wash kept the path, so the stroke draws its outline over it.
+        let _ = ctx.stroke_preserve();
+        ctx.new_path();
+        return;
+    }
+    let _ = ctx.stroke();
 }
 
 /// Draw a stroke directly in the context's current user space. Used by the PDF
@@ -4380,9 +4442,14 @@ pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
     build_stroke_path(ctx, stroke);
     if pressure_varies(stroke) {
         let _ = ctx.fill();
-    } else {
-        let _ = ctx.stroke();
+        return;
     }
+    if fill_shape_wash(ctx, stroke, alpha, false) {
+        let _ = ctx.stroke_preserve();
+        ctx.new_path();
+        return;
+    }
+    let _ = ctx.stroke();
 }
 
 /// Hit test against a stroke, using an already-computed bounding box.
@@ -4421,6 +4488,34 @@ fn rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     ctx.arc(x + r, y + h - r, r, PI * 0.5, PI);
     ctx.arc(x + r, y + r, r, PI, PI * 1.5);
     ctx.close_path();
+}
+
+/// Snap the end of a shape gesture while Shift is held: lines land on
+/// horizontals, verticals and 45 degree diagonals, and boxes become squares or
+/// circles so a rectangle or an ellipse comes out regular.
+fn snap_shape_point(kind: ShapeKind, start: (f64, f64), current: (f64, f64)) -> (f64, f64) {
+    let dx = current.0 - start.0;
+    let dy = current.1 - start.1;
+    match kind {
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let length = dx.hypot(dy);
+            if length < 1e-6 {
+                return current;
+            }
+            let step = PI / 4.0;
+            let angle = (dy.atan2(dx) / step).round() * step;
+            (
+                start.0 + length * angle.cos(),
+                start.1 + length * angle.sin(),
+            )
+        }
+        _ => {
+            let side = dx.abs().max(dy.abs());
+            let sign_x = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sign_y = if dy < 0.0 { -1.0 } else { 1.0 };
+            (start.0 + side * sign_x, start.1 + side * sign_y)
+        }
+    }
 }
 
 /// Normalized bounding box of a shape gesture: (left, top, right, bottom).
@@ -4467,7 +4562,109 @@ fn append_shape_path(ctx: &Context, kind: ShapeKind, points: &[Point]) {
             ctx.line_to(x0, y1);
             ctx.close_path();
         }
+        ShapeKind::Arrow => {
+            // A shaft from the start point to the end point, with a head whose
+            // size follows the shaft so short arrows keep a readable tip.
+            let a = points[0];
+            let b = points.get(1).copied().unwrap_or(a);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = (dx * dx + dy * dy).sqrt();
+            if length < 1e-6 {
+                return;
+            }
+            let (ux, uy) = (dx / length, dy / length);
+            let head = (length * 0.28).clamp(6.0, 46.0);
+            let half = head * 0.42;
+            ctx.move_to(a.x, a.y);
+            ctx.line_to(b.x - ux * head * 0.85, b.y - uy * head * 0.85);
+            // Head: two barbs off the tip.
+            ctx.move_to(b.x - ux * head - uy * half, b.y - uy * head + ux * half);
+            ctx.line_to(b.x, b.y);
+            ctx.line_to(b.x - ux * head + uy * half, b.y - uy * head - ux * half);
+        }
     }
+}
+
+/// Trace a lasso in screen space, closed back to where it started.
+fn append_lasso_path(ctx: &Context, path: &[(f64, f64)], zoom: f64, tx: f64, ty: f64) {
+    let Some(first) = path.first() else {
+        return;
+    };
+    ctx.move_to(first.0 * zoom + tx, first.1 * zoom + ty);
+    for point in &path[1..] {
+        ctx.line_to(point.0 * zoom + tx, point.1 * zoom + ty);
+    }
+    ctx.close_path();
+}
+
+/// Bounding box of a lasso, in world coordinates.
+fn lasso_bounds(path: &[(f64, f64)]) -> Rect {
+    let mut rect = Rect {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+        w: 0.0,
+        h: 0.0,
+    };
+    let mut right = f64::NEG_INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for (x, y) in path {
+        rect.x = rect.x.min(*x);
+        rect.y = rect.y.min(*y);
+        right = right.max(*x);
+        bottom = bottom.max(*y);
+    }
+    if !rect.x.is_finite() || !rect.y.is_finite() {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        };
+    }
+    rect.w = (right - rect.x).max(0.0);
+    rect.h = (bottom - rect.y).max(0.0);
+    rect
+}
+
+/// Whether the lasso takes a stroke. A drag too short to have drawn a loop
+/// still selects everything inside the box it covered, so a quick flick keeps
+/// behaving like a marquee.
+fn lasso_hits(stroke: &Stroke, path: &[(f64, f64)]) -> bool {
+    if path.len() < 3 {
+        return stroke_intersects_rect(stroke, lasso_bounds(path));
+    }
+    stroke_touches_lasso(stroke, path)
+}
+
+/// Whether a stroke has any of its points inside the lasso.
+fn stroke_touches_lasso(stroke: &Stroke, path: &[(f64, f64)]) -> bool {
+    if path.len() < 3 {
+        return false;
+    }
+    if let Some(bounds) = stroke_bounds(stroke) {
+        if !lasso_bounds(path).intersects(bounds.x, bounds.y, bounds.w, bounds.h) {
+            return false;
+        }
+    }
+    stroke
+        .points
+        .iter()
+        .any(|point| point_in_polygon(point.x, point.y, path))
+}
+
+/// Even-odd ray cast: whether `(x, y)` falls inside a closed polygon.
+fn point_in_polygon(x: f64, y: f64, polygon: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut previous = polygon.len() - 1;
+    for current in 0..polygon.len() {
+        let (xi, yi) = polygon[current];
+        let (xj, yj) = polygon[previous];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
 }
 
 /// Outline of a shape as a closed polyline, used for hit testing.
@@ -4498,6 +4695,11 @@ fn shape_polygon(kind: ShapeKind, points: &[Point]) -> Vec<(f64, f64)> {
         ShapeKind::Triangle => {
             let cx = (x0 + x1) * 0.5;
             vec![(cx, y0), (x1, y1), (x0, y1), (cx, y0)]
+        }
+        ShapeKind::Arrow => {
+            let a = points[0];
+            let b = points.get(1).copied().unwrap_or(a);
+            vec![(a.x, a.y), (b.x, b.y)]
         }
     }
 }
@@ -4531,6 +4733,8 @@ fn shape_contains(kind: ShapeKind, points: &[Point], x: f64, y: f64) -> bool {
             nx * nx + ny * ny <= 1.0
         }
         ShapeKind::Triangle => polygon_contains(&shape_polygon(kind, points), x, y),
+        // The arrow is a line for the purposes of tapping it.
+        ShapeKind::Arrow => false,
     }
 }
 
@@ -4885,6 +5089,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.layout = note.layout();
         state.note = Some(note);
@@ -4911,6 +5116,7 @@ mod tests {
             width: 4.0,
             points: vec![Point { x, y, p: 0.5 }],
             shape: None,
+            filled: false,
         }
     }
 
@@ -4944,6 +5150,109 @@ mod tests {
             note.pages[0].strokes[0].points[0].y,
             note.page_tops()[0] + 10.0
         );
+    }
+
+    #[test]
+    fn shift_snaps_shapes_to_regular_forms() {
+        // A nearly horizontal line becomes exactly horizontal, keeping its
+        // length so the gesture still reaches where the pen went.
+        let (x, y) = snap_shape_point(ShapeKind::Line, (10.0, 10.0), (110.0, 18.0));
+        assert!((y - 10.0).abs() < 1e-9, "y {y}");
+        assert!((x - 10.0 - (100.0f64 * 100.0 + 64.0).sqrt()).abs() < 1e-9);
+
+        // Diagonal gestures land on 45 degrees.
+        let (x, y) = snap_shape_point(ShapeKind::Line, (0.0, 0.0), (100.0, 80.0));
+        assert!((x - y).abs() < 1e-9, "x {x} y {y}");
+
+        // Boxes become squares, in the direction the pen went.
+        let (x, y) = snap_shape_point(ShapeKind::Rect, (0.0, 0.0), (120.0, -40.0));
+        assert_eq!((x, y), (120.0, -120.0));
+        let (x, y) = snap_shape_point(ShapeKind::Ellipse, (50.0, 50.0), (20.0, 90.0));
+        assert_eq!((x, y), (10.0, 90.0));
+    }
+
+    #[test]
+    fn a_lasso_selects_the_strokes_it_encloses() {
+        let inside = ink_at(50.0, 50.0);
+        let outside = ink_at(200.0, 200.0);
+        let crossing = Stroke {
+            points: vec![
+                Point {
+                    x: 40.0,
+                    y: 60.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 300.0,
+                    y: 60.0,
+                    p: 0.5,
+                },
+            ],
+            ..ink_at(0.0, 0.0)
+        };
+        let lasso = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+
+        assert!(stroke_touches_lasso(&inside, &lasso));
+        assert!(!stroke_touches_lasso(&outside, &lasso));
+        // Only part of the stroke has to be inside.
+        assert!(stroke_touches_lasso(&crossing, &lasso));
+        // A stray click is not a lasso.
+        assert!(!stroke_touches_lasso(&inside, &lasso[..2]));
+    }
+
+    #[test]
+    fn the_eraser_can_be_limited_to_highlighter_marks() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "test");
+        let pen = ink_at(50.0, 50.0);
+        let mut marker = ink_at(50.0, 50.0);
+        marker.id = 2;
+        marker.tool = StrokeTool::Highlighter;
+        note.pages[0].strokes = vec![pen, marker];
+        state.note = Some(note);
+
+        let every = erase_hits_cached(
+            state.note.as_ref(),
+            &state.bounds_cache,
+            &state.bounds_dirty,
+            0,
+            (50.0, 50.0),
+            10.0,
+            false,
+        );
+        assert_eq!(every.len(), 2);
+
+        let markers = erase_hits_cached(
+            state.note.as_ref(),
+            &state.bounds_cache,
+            &state.bounds_dirty,
+            0,
+            (50.0, 50.0),
+            10.0,
+            true,
+        );
+        assert_eq!(markers, vec![1], "only the highlighter should be hit");
+    }
+
+    #[test]
+    fn an_arrow_is_a_line_for_tapping_but_draws_a_head() {
+        let points = vec![
+            Point {
+                x: 10.0,
+                y: 10.0,
+                p: 0.5,
+            },
+            Point {
+                x: 90.0,
+                y: 50.0,
+                p: 0.5,
+            },
+        ];
+        assert_eq!(
+            shape_polygon(ShapeKind::Arrow, &points),
+            vec![(10.0, 10.0), (90.0, 50.0)]
+        );
+        assert!(!shape_contains(ShapeKind::Arrow, &points, 50.0, 30.0));
     }
 
     #[test]
@@ -5111,6 +5420,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.layout = note.layout();
         state.note = Some(note);
@@ -5169,6 +5479,7 @@ mod tests {
                     })
                     .collect(),
                 shape: None,
+                filled: false,
             });
         }
         state.note = Some(note);
@@ -5209,6 +5520,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         };
         state.note.as_mut().unwrap().pages[0]
             .strokes
@@ -5275,6 +5587,7 @@ mod tests {
                     })
                     .collect(),
                 shape: None,
+                filled: false,
             });
         }
         state.note = Some(note);
@@ -5353,6 +5666,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.note = Some(note);
         let background = infinite_palette(true).stops[2];
@@ -5456,6 +5770,7 @@ mod tests {
             width: 6.0,
             points,
             shape: None,
+            filled: false,
         };
         assert!(pressure_varies(&stroke));
         let mut surface = rasterize_stroke(&stroke, 100);
@@ -5486,6 +5801,7 @@ mod tests {
                 })
                 .collect(),
             shape: None,
+            filled: false,
         };
         assert!(!pressure_varies(&stroke));
         let mut surface = rasterize_stroke(&stroke, 100);
@@ -5677,6 +5993,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         };
         state.note.as_mut().unwrap().pages[0]
             .strokes
@@ -5722,6 +6039,7 @@ mod tests {
                 p: 0.5,
             }],
             shape: None,
+            filled: false,
         });
         state.note = Some(note);
         state.layout = Vec::new();
@@ -5822,6 +6140,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         });
         state.selection = vec![1, 2];
         state.selection_page = Some(0);

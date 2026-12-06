@@ -202,6 +202,7 @@ mod tests {
                 },
             ],
             shape: None,
+            filled: false,
         }
     }
 

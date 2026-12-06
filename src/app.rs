@@ -64,6 +64,7 @@ struct Toolbar {
     hand: gtk::ToggleButton,
     shape_picker: gtk::Box,
     shape_buttons: Vec<(gtk::ToggleButton, ShapeKind)>,
+    shape_fill: gtk::ToggleButton,
     palette: gtk::Box,
     pen_palette: gtk::Box,
     highlight_palette: gtk::Box,
@@ -255,6 +256,8 @@ struct AppState {
     highlighter_size: f64,
     eraser_size: f64,
     shape_kind: ShapeKind,
+    shape_filled: bool,
+    eraser_marker_only: bool,
     presets: Vec<PenPreset>,
     /// One-finger touch pans instead of drawing.
     touch_pan: bool,
@@ -285,6 +288,8 @@ impl AppState {
             highlighter_size: settings.highlighter_size,
             eraser_size: settings.eraser_size,
             shape_kind: settings.shape_kind,
+            shape_filled: settings.shape_filled,
+            eraser_marker_only: settings.eraser_marker_only,
             presets: settings.presets.clone(),
             touch_pan: settings.touch_pan,
             pending: HashSet::new(),
@@ -303,6 +308,8 @@ impl AppState {
             pen_color: self.pen_color.clone(),
             highlight_color: self.highlight_color.clone(),
             shape_kind: self.shape_kind,
+            shape_filled: self.shape_filled,
+            eraser_marker_only: self.eraser_marker_only,
             presets: self.presets.clone(),
             touch_pan: self.touch_pan,
         }
@@ -640,6 +647,17 @@ fn build_toolbar() -> Toolbar {
         shape_picker.append(&button);
         shape_buttons.push((button, kind));
     }
+    // Fill toggle: shapes are drawn as outlines unless this is on.
+    let shape_fill = gtk::ToggleButton::new();
+    let fill_icon = gtk::Image::from_icon_name("sumi-fill-symbolic");
+    fill_icon.set_pixel_size(17);
+    shape_fill.set_child(Some(&fill_icon));
+    shape_fill.set_tooltip_text(Some("図形を塗りつぶす"));
+    shape_fill.add_css_class("tool");
+    shape_fill.set_focus_on_click(false);
+    shape_picker.append(&separator());
+    shape_picker.append(&shape_fill);
+
     shape_picker.set_visible(false);
     root.append(&shape_picker);
 
@@ -732,6 +750,7 @@ fn build_toolbar() -> Toolbar {
         hand,
         shape_picker,
         shape_buttons,
+        shape_fill,
         palette,
         pen_palette,
         highlight_palette,
@@ -906,6 +925,18 @@ impl App {
                     app.canvas.set_shape_kind(kind);
                     app.persist_tool_settings();
                     app.canvas.area.grab_focus();
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(self);
+            self.toolbar.shape_fill.connect_toggled(move |button| {
+                if let Some(app) = weak.upgrade() {
+                    let on = button.is_active();
+                    app.state.borrow_mut().shape_filled = on;
+                    app.canvas.set_shape_filled(on);
+                    app.persist_tool_settings();
                 }
             });
         }
@@ -1374,6 +1405,10 @@ impl App {
                     app.canvas.set_space_down(true);
                     return glib::Propagation::Stop;
                 }
+                if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                    // Shift makes the shape tool snap; other handlers still see it.
+                    app.canvas.set_shift_down(true);
+                }
                 if ctrl && (key == gdk::Key::s || key == gdk::Key::S) {
                     app.save_now();
                     return glib::Propagation::Stop;
@@ -1495,6 +1530,9 @@ impl App {
                 }
                 if key == gdk::Key::space {
                     app.canvas.set_space_down(false);
+                }
+                if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                    app.canvas.set_shift_down(false);
                 }
             });
         }
@@ -1672,6 +1710,32 @@ impl App {
             button
         };
         body.append(&touch_pan);
+
+        let eraser_mode = {
+            let on = self.state.borrow().eraser_marker_only;
+            let (button, state) = menu_toggle(
+                "sumi-highlighter-symbolic",
+                "消しゴムの範囲",
+                eraser_mode_state(on),
+            );
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(app) = weak.upgrade() {
+                    let on = !app.state.borrow().eraser_marker_only;
+                    app.state.borrow_mut().eraser_marker_only = on;
+                    app.canvas.set_eraser_marker_only(on);
+                    app.persist_tool_settings();
+                    state.set_text(eraser_mode_state(on));
+                    app.canvas.area.grab_focus();
+                }
+            });
+            button
+        };
+        body.append(&eraser_mode);
 
         body.append(&gtk::Separator::new(Orientation::Horizontal));
 
@@ -2402,6 +2466,10 @@ impl App {
         self.canvas.set_touch_pan(settings.touch_pan);
         self.activate_tool(settings.tool);
         self.canvas.set_shape_kind(settings.shape_kind);
+        self.canvas.set_shape_filled(settings.shape_filled);
+        self.canvas
+            .set_eraser_marker_only(settings.eraser_marker_only);
+        self.toolbar.shape_fill.set_active(settings.shape_filled);
         self.update_tool_ui();
     }
 
@@ -2961,6 +3029,15 @@ fn menu_button(icon: &str, label: &str, subtitle: &str) -> gtk::Button {
     body.append(&text);
     button.set_child(Some(&body));
     button
+}
+
+/// Whether the eraser takes everything or only highlighter marks.
+fn eraser_mode_state(marker_only: bool) -> &'static str {
+    if marker_only {
+        "マーカーだけ消す"
+    } else {
+        "すべて消す"
+    }
 }
 
 /// How a touch pointer behaves: scroll the note, or draw with the finger.
