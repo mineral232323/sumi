@@ -1,6 +1,11 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -9,6 +14,8 @@ use crate::model::{Note, NoteKind, NoteMeta, Page, SavedView, ToolSettings};
 pub struct Store {
     conn: Connection,
     pdf_dir: PathBuf,
+    /// The database the save worker opens for itself.
+    db_path: PathBuf,
 }
 
 impl Store {
@@ -25,7 +32,8 @@ impl Store {
         let pdf_dir = data_dir.join("pdfs");
         fs::create_dir_all(&pdf_dir).map_err(|e| format!("PDFフォルダを作成できません: {e}"))?;
 
-        let conn = Connection::open(data_dir.join("sumi.db"))
+        let db_path = data_dir.join("sumi.db");
+        let conn = Connection::open(&db_path)
             .map_err(|e| format!("データベースを開けません: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -53,7 +61,11 @@ impl Store {
              );",
         )
         .map_err(|e| format!("データベースを初期化できません: {e}"))?;
-        Ok(Self { conn, pdf_dir })
+        Ok(Self {
+            conn,
+            pdf_dir,
+            db_path,
+        })
     }
 
     /// Global tool settings shared by every note. Missing or broken values
@@ -231,53 +243,15 @@ impl Store {
 
     /// Save note metadata and only the pages whose index is in `dirty_pages`.
     pub fn save(&self, note: &Note, dirty_pages: &[usize]) -> Result<(), String> {
-        let sizes = serde_json::to_string(&note.page_sizes).map_err(|e| e.to_string())?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("保存を開始できません: {e}"))?;
-        tx.execute(
-            "INSERT INTO notes
-                (id, title, kind, created_at, updated_at, page_count, page_sizes, pages, pdf_file)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                title=excluded.title, kind=excluded.kind, updated_at=excluded.updated_at,
-                page_count=excluded.page_count, page_sizes=excluded.page_sizes,
-                pages='[]', pdf_file=excluded.pdf_file",
-            params![
-                note.id,
-                note.title,
-                note.kind.as_str(),
-                note.created_at,
-                note.updated_at,
-                note.pages.len() as i64,
-                sizes,
-                note.pdf_file,
-            ],
-        )
-        .map_err(|e| format!("保存できません: {e}"))?;
+        let job = SaveJob::from_note(0, note, dirty_pages);
+        write_job(&self.conn, &job)
+    }
 
-        for &index in dirty_pages {
-            let Some(page) = note.pages.get(index) else {
-                continue;
-            };
-            let data = serde_json::to_string(page).map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO note_pages (note_id, page_index, data)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(note_id, page_index) DO UPDATE SET data=excluded.data",
-                params![note.id, index as i64, data],
-            )
-            .map_err(|e| format!("ページを保存できません: {e}"))?;
-        }
-        tx.execute(
-            "DELETE FROM note_pages WHERE note_id = ?1 AND page_index >= ?2",
-            params![note.id, note.pages.len() as i64],
-        )
-        .map_err(|e| format!("古いページを削除できません: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("保存を確定できません: {e}"))?;
-        Ok(())
+    /// Start a save thread with its own database connection. The caller only
+    /// hands over cloned pages; the JSON encoding and the SQLite transaction
+    /// happen on that thread.
+    pub fn spawn_save_worker(&self) -> Result<SaveWorker, String> {
+        SaveWorker::spawn(self.db_path.clone())
     }
 
     pub fn save_all(&self, note: &Note) -> Result<(), String> {
@@ -347,6 +321,285 @@ impl Store {
     pub fn pdf_path(&self, name: &str) -> PathBuf {
         self.pdf_dir.join(name)
     }
+}
+
+/// One note written by the background worker. It is built on the main thread,
+/// which only clones the note metadata and the pages that changed; the JSON
+/// encoding and the SQLite transaction happen on the worker thread.
+pub struct SaveJob {
+    /// Sequence number from the worker, so a caller can tell when everything it
+    /// queued has reached the database.
+    pub generation: u64,
+    pub id: String,
+    pub title: String,
+    pub kind: NoteKind,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub page_sizes: Vec<[f64; 2]>,
+    pub pdf_file: Option<String>,
+    pub page_count: usize,
+    pub dirty_pages: Vec<(usize, Page)>,
+}
+
+impl SaveJob {
+    fn from_note(generation: u64, note: &Note, dirty_pages: &[usize]) -> Self {
+        Self {
+            generation,
+            id: note.id.clone(),
+            title: note.title.clone(),
+            kind: note.kind,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+            page_sizes: note.page_sizes.clone(),
+            pdf_file: note.pdf_file.clone(),
+            page_count: note.pages.len(),
+            dirty_pages: dirty_pages
+                .iter()
+                .filter_map(|&index| note.pages.get(index).map(|page| (index, page.clone())))
+                .collect(),
+        }
+    }
+}
+
+enum SaveTask {
+    Job(SaveJob),
+    Stop,
+}
+
+/// Called on the worker thread when a write fails, so the UI can put the note
+/// back into the pending set.
+type ErrorHandler = Box<dyn Fn(&str, &str) + Send>;
+
+/// What the worker has finished so far, shared with the thread that waits.
+struct Progress {
+    finished: Mutex<u64>,
+    signal: Condvar,
+}
+
+/// A single background thread that owns its own database connection and writes
+/// saves off the UI thread, so a 7.8 MB page JSON never stalls a frame.
+pub struct SaveWorker {
+    tx: Option<Sender<SaveTask>>,
+    progress: Arc<Progress>,
+    handler: Arc<Mutex<Option<ErrorHandler>>>,
+    /// Highest generation handed to the worker so far.
+    submitted: Cell<u64>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SaveWorker {
+    fn spawn(db_path: PathBuf) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel::<SaveTask>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let progress = Arc::new(Progress {
+            finished: Mutex::new(0),
+            signal: Condvar::new(),
+        });
+        let handler: Arc<Mutex<Option<ErrorHandler>>> = Arc::new(Mutex::new(None));
+
+        let thread_progress = Arc::clone(&progress);
+        let thread_handler = Arc::clone(&handler);
+        let handle = thread::Builder::new()
+            .name("sumi-save".to_string())
+            .spawn(move || {
+                let conn = match open_connection(&db_path) {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                for task in rx {
+                    match task {
+                        SaveTask::Job(job) => {
+                            let generation = job.generation;
+                            let id = job.id.clone();
+                            if let Err(error) = write_job(&conn, &job) {
+                                if let Ok(guard) = thread_handler.lock() {
+                                    if let Some(report) = guard.as_ref() {
+                                        report(&id, &error);
+                                    }
+                                }
+                            }
+                            // Mark the job done before reporting, so a failure
+                            // callback can never hold up a waiting flush.
+                            finish_job(&thread_progress, generation);
+                        }
+                        SaveTask::Stop => break,
+                    }
+                }
+                // Nothing else will be written, so release any waiter.
+                finish_job(&thread_progress, u64::MAX);
+            })
+            .map_err(|e| format!("保存ワーカーを起動できません: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(tx),
+                progress,
+                handler,
+                submitted: Cell::new(0),
+                handle: Some(handle),
+            }),
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("保存ワーカーを起動できません".to_string())
+            }
+        }
+    }
+
+    /// Install the callback that reports failed writes. It runs on the worker
+    /// thread, so it must not touch the UI directly.
+    pub fn set_error_handler(&self, report: ErrorHandler) {
+        if let Ok(mut guard) = self.handler.lock() {
+            *guard = Some(report);
+        }
+    }
+
+    /// Queue a save for `note`, cloning only its metadata and the pages whose
+    /// index is in `dirty_pages`. Nothing is serialised or written here, so the
+    /// call returns without blocking the UI thread.
+    pub fn submit_note(&self, note: &Note, dirty_pages: &[usize]) -> Result<(), String> {
+        let generation = self.submitted.get() + 1;
+        let job = SaveJob::from_note(generation, note, dirty_pages);
+        let Some(tx) = self.tx.as_ref() else {
+            return Err("保存ワーカーが停止しています".to_string());
+        };
+        tx.send(SaveTask::Job(job))
+            .map_err(|_| "保存ワーカーが停止しています".to_string())?;
+        self.submitted.set(generation);
+        Ok(())
+    }
+
+    /// Whether every job handed over so far has reached the database.
+    pub fn is_flushed(&self) -> bool {
+        let target = self.submitted.get();
+        match self.progress.finished.lock() {
+            Ok(finished) => *finished >= target,
+            Err(_) => true,
+        }
+    }
+
+    /// Block until every queued job has been written (or the worker died).
+    pub fn flush_and_wait(&self) {
+        let target = self.submitted.get();
+        let Ok(mut finished) = self.progress.finished.lock() else {
+            return;
+        };
+        while *finished < target {
+            let Ok((guard, _)) = self
+                .progress
+                .signal
+                .wait_timeout(finished, Duration::from_millis(20))
+            else {
+                return;
+            };
+            finished = guard;
+            let worker_gone = self
+                .handle
+                .as_ref()
+                .map(|handle| handle.is_finished())
+                .unwrap_or(true);
+            if *finished < target && worker_gone {
+                break;
+            }
+        }
+    }
+
+    /// Generation of the last queued job; only useful to tests.
+    #[allow(dead_code)]
+    pub fn last_generation(&self) -> u64 {
+        self.submitted.get()
+    }
+}
+
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        // Jobs already queued are written before the stop request is read, so
+        // nothing is lost when the window goes away.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(SaveTask::Stop);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn finish_job(progress: &Progress, generation: u64) {
+    if let Ok(mut finished) = progress.finished.lock() {
+        if *finished < generation {
+            *finished = generation;
+        }
+    }
+    progress.signal.notify_all();
+}
+
+fn open_connection(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| format!("データベースを開けません: {e}"))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|e| format!("データベースを初期化できません: {e}"))?;
+    Ok(conn)
+}
+
+/// Write one job: the metadata row, the changed pages, and the cleanup of pages
+/// past the end. All of the encoding happens here, on the worker thread.
+fn write_job(conn: &Connection, job: &SaveJob) -> Result<(), String> {
+    let sizes = serde_json::to_string(&job.page_sizes).map_err(|e| e.to_string())?;
+    let mut encoded: Vec<(usize, String)> = Vec::with_capacity(job.dirty_pages.len());
+    for (index, page) in &job.dirty_pages {
+        let data = serde_json::to_string(page).map_err(|e| e.to_string())?;
+        encoded.push((*index, data));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("保存を開始できません: {e}"))?;
+    tx.execute(
+        "INSERT INTO notes
+            (id, title, kind, created_at, updated_at, page_count, page_sizes, pages, pdf_file)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            title=excluded.title, kind=excluded.kind, updated_at=excluded.updated_at,
+            page_count=excluded.page_count, page_sizes=excluded.page_sizes,
+            pages='[]', pdf_file=excluded.pdf_file",
+        params![
+            job.id,
+            job.title,
+            job.kind.as_str(),
+            job.created_at,
+            job.updated_at,
+            job.page_count as i64,
+            sizes,
+            job.pdf_file,
+        ],
+    )
+    .map_err(|e| format!("保存できません: {e}"))?;
+
+    for (index, data) in encoded {
+        tx.execute(
+            "INSERT INTO note_pages (note_id, page_index, data)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(note_id, page_index) DO UPDATE SET data=excluded.data",
+            params![job.id, index as i64, data],
+        )
+        .map_err(|e| format!("ページを保存できません: {e}"))?;
+    }
+    tx.execute(
+        "DELETE FROM note_pages WHERE note_id = ?1 AND page_index >= ?2",
+        params![job.id, job.page_count as i64],
+    )
+    .map_err(|e| format!("古いページを削除できません: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("保存を確定できません: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -597,6 +850,137 @@ mod tests {
         assert_eq!(loaded.pages, note.pages);
         let loaded_again = store.load(&note.id).unwrap();
         assert_eq!(loaded_again.pages, note.pages);
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A page with one stroke at `x`, so two versions of a note differ visibly.
+    fn page_with_stroke(x: f64) -> Page {
+        let mut page = Page::default();
+        page.strokes.push(Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 3.0,
+            points: vec![
+                Point { x, y: 0.0, p: 0.5 },
+                Point {
+                    x: x + 10.0,
+                    y: 10.0,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+            filled: false,
+        });
+        page
+    }
+
+    #[test]
+    fn save_worker_writes_in_generation_order() {
+        let (store, dir) = temp_store();
+        let worker = store.spawn_save_worker().unwrap();
+
+        let mut note = test_note();
+        note.pages[0] = page_with_stroke(1.0);
+        worker.submit_note(&note, &[0]).unwrap();
+        assert_eq!(worker.last_generation(), 1);
+
+        // A second change to the same page lands after the first one.
+        note.pages[0] = page_with_stroke(50.0);
+        note.updated_at += 1;
+        worker.submit_note(&note, &[0]).unwrap();
+        assert_eq!(worker.last_generation(), 2);
+
+        worker.flush_and_wait();
+        assert!(worker.is_flushed());
+
+        let loaded = store.load(&note.id).unwrap();
+        assert_eq!(loaded.pages[0], note.pages[0]);
+        assert_eq!(loaded.updated_at, note.updated_at);
+        assert_eq!(loaded.pages.len(), note.pages.len());
+
+        drop(worker);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_worker_writes_only_the_dirty_pages() {
+        let (store, dir) = temp_store();
+        let mut note = test_note();
+        note.pages[0] = page_with_stroke(1.0);
+        note.pages[1] = page_with_stroke(2.0);
+        store.save_all(&note).unwrap();
+
+        let worker = store.spawn_save_worker().unwrap();
+        // Both pages change in memory, but only page 0 is handed over.
+        note.pages[0] = page_with_stroke(30.0);
+        note.pages[1] = page_with_stroke(70.0);
+        worker.submit_note(&note, &[0]).unwrap();
+        worker.flush_and_wait();
+
+        let loaded = store.load(&note.id).unwrap();
+        assert_eq!(loaded.pages[0].strokes[0].points[0].x, 30.0);
+        // The page that was not dirty keeps what is on disk.
+        assert_eq!(loaded.pages[1].strokes[0].points[0].x, 2.0);
+
+        drop(worker);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_worker_drains_on_flush_and_on_drop() {
+        let (store, dir) = temp_store();
+        let mut note = test_note();
+        note.pages[0] = page_with_stroke(3.0);
+        note.pages[1] = page_with_stroke(4.0);
+
+        let worker = store.spawn_save_worker().unwrap();
+        for (index, x) in [(0usize, 11.0), (1usize, 12.0)] {
+            note.pages[index] = page_with_stroke(x);
+            worker.submit_note(&note, &[index]).unwrap();
+        }
+        // Two jobs are queued; the flush waits for both.
+        worker.flush_and_wait();
+        assert!(worker.is_flushed());
+        let loaded = store.load(&note.id).unwrap();
+        assert_eq!(loaded.pages[0].strokes[0].points[0].x, 11.0);
+        assert_eq!(loaded.pages[1].strokes[0].points[0].x, 12.0);
+
+        // A job still in flight when the worker goes away is not lost.
+        note.pages[0] = page_with_stroke(99.0);
+        worker.submit_note(&note, &[0]).unwrap();
+        drop(worker);
+        let loaded = store.load(&note.id).unwrap();
+        assert_eq!(loaded.pages[0].strokes[0].points[0].x, 99.0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_worker_reports_a_failed_write() {
+        let (store, dir) = temp_store();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = store.spawn_save_worker().unwrap();
+        worker.set_error_handler(Box::new(move |note_id, error| {
+            let _ = tx.send((note_id.to_string(), error.to_string()));
+        }));
+
+        // Without the page table the worker's transaction cannot land, so the
+        // failure has to come back through the handler.
+        store
+            .conn
+            .execute_batch("DROP TABLE note_pages")
+            .unwrap();
+
+        let note = test_note();
+        worker.submit_note(&note, &[0]).unwrap();
+        worker.flush_and_wait();
+        let reported = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reported.0, note.id);
+        assert!(!reported.1.is_empty());
+
+        drop(worker);
         drop(store);
         let _ = fs::remove_dir_all(dir);
     }

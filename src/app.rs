@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gtk::gdk;
@@ -19,7 +19,7 @@ use crate::model::{
     SavedView, ShapeKind, ToolSettings, ERASER_SIZE_RANGE, HIGHLIGHTER_SIZE_RANGE, PEN_SIZE_RANGE,
 };
 use crate::pdf::{self, PdfDoc};
-use crate::store::Store;
+use crate::store::{SaveWorker, Store};
 
 /// Writing stops for this long and the note is saved, so a burst of strokes
 /// costs one save instead of one write per stroke.
@@ -242,6 +242,40 @@ struct RowWidgets {
     subtitle: gtk::Label,
 }
 
+/// Everything `update_view` derives from `ViewInfo`, kept so a repeated update
+/// only touches the widgets whose value actually changed.
+#[derive(Clone, PartialEq)]
+struct LastView {
+    zoom_label: String,
+    has_note: bool,
+    can_undo: bool,
+    can_redo: bool,
+    save_sensitive: bool,
+    show_pages: bool,
+    page_label: String,
+    add_page_visible: bool,
+}
+
+/// Carries a downgraded `Rc<App>` to the save worker, which only hands it back
+/// to `MainContext::invoke`.
+struct SendWeak<T>(Weak<T>);
+
+// SAFETY: the `Rc` is cloned and dropped by the closure that `invoke` runs on
+// the main thread. The worker thread only moves this pointer around.
+unsafe impl<T> Send for SendWeak<T> {}
+
+impl<T> Clone for SendWeak<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> SendWeak<T> {
+    fn upgrade(&self) -> Option<Rc<T>> {
+        self.0.upgrade()
+    }
+}
+
 struct AppState {
     metas: Vec<NoteMeta>,
     displayed: Vec<String>,
@@ -263,6 +297,11 @@ struct AppState {
     touch_pan: bool,
     /// Ids of notes with unsaved changes.
     pending: HashSet<String>,
+    /// Notes whose background write failed, so the next flush rewrites every
+    /// page: the canvas has already forgotten which ones had changed.
+    needs_full_save: HashSet<String>,
+    /// The values last pushed into the header and pills.
+    last_view: Option<LastView>,
     rebuilding: bool,
     adjusting: bool,
     syncing_toggle: bool,
@@ -293,6 +332,8 @@ impl AppState {
             presets: settings.presets.clone(),
             touch_pan: settings.touch_pan,
             pending: HashSet::new(),
+            needs_full_save: HashSet::new(),
+            last_view: None,
             rebuilding: false,
             adjusting: false,
             syncing_toggle: false,
@@ -346,6 +387,8 @@ struct App {
     next_btn: gtk::Button,
     add_page_btn: gtk::Button,
     store: RefCell<Store>,
+    /// Writes notes off the UI thread, so a large page never stalls a frame.
+    save_worker: SaveWorker,
     state: RefCell<AppState>,
     /// Pending autosave, cancelled and restarted on every change.
     autosave: Cell<Option<glib::SourceId>>,
@@ -363,6 +406,13 @@ pub fn build(application: &adw::Application) {
         }
     };
     let stored_settings = store.load_tool_settings();
+    let save_worker = match store.spawn_save_worker() {
+        Ok(worker) => worker,
+        Err(error) => {
+            show_error(application, &error);
+            return;
+        }
+    };
 
     let window = adw::ApplicationWindow::builder()
         .application(application)
@@ -574,10 +624,27 @@ pub fn build(application: &adw::Application) {
         next_btn,
         add_page_btn,
         store: RefCell::new(store),
+        save_worker,
         state: RefCell::new(AppState::new(stored_settings)),
         autosave: Cell::new(None),
         trash: RefCell::new(Vec::new()),
     });
+
+    // A failed background write has to surface on the main loop, where the
+    // note can go back into the pending set and the toast can be shown.
+    {
+        let weak = SendWeak(Rc::downgrade(&app));
+        app.save_worker.set_error_handler(Box::new(move |note_id, error| {
+            let weak = weak.clone();
+            let note_id = note_id.to_string();
+            let error = error.to_string();
+            glib::MainContext::default().invoke(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.on_save_error(&note_id, &error);
+                }
+            });
+        }));
+    }
 
     app.wire();
     app.restore_tool_settings();
@@ -1219,7 +1286,7 @@ impl App {
             let weak = Rc::downgrade(self);
             self.window.connect_close_request(move |_| {
                 if let Some(app) = weak.upgrade() {
-                    app.flush_saves();
+                    app.flush_saves_and_wait();
                     app.remember_view();
                 }
                 glib::Propagation::Proceed
@@ -1938,7 +2005,7 @@ impl App {
         if self.state.borrow().active_id.as_deref() == Some(id) && self.canvas.has_note() {
             return;
         }
-        self.flush_saves();
+        self.flush_saves_and_wait();
         let loaded = self.store.borrow().load(id);
         match loaded {
             Ok(note) => self.open_note(note),
@@ -1988,7 +2055,7 @@ impl App {
             self.import_pdf();
             return;
         }
-        self.flush_saves();
+        self.flush_saves_and_wait();
         let title = match kind {
             NoteKind::Infinite => "無題の無限ノート",
             NoteKind::Paged => "無題のページノート",
@@ -2051,7 +2118,7 @@ impl App {
                 return;
             }
         };
-        self.flush_saves();
+        self.flush_saves_and_wait();
         let title = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2409,8 +2476,42 @@ impl App {
             .map(|st| st.active_id.is_some())
             .unwrap_or(false);
         let dirty = self.has_pending_changes();
-        self.save_btn.set_sensitive(has_note && dirty);
+        self.set_save_sensitive(has_note && dirty);
         self.canvas.with_note(|note| self.update_header(note));
+    }
+
+    /// The save button follows the pending set, so the cached view state is
+    /// kept in step with what the button actually shows.
+    fn set_save_sensitive(&self, sensitive: bool) {
+        let unchanged = match self.state.try_borrow_mut() {
+            Ok(mut st) => match st.last_view.as_mut() {
+                Some(view) => {
+                    let same = view.save_sensitive == sensitive;
+                    view.save_sensitive = sensitive;
+                    same
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        if !unchanged {
+            self.save_btn.set_sensitive(sensitive);
+        }
+    }
+
+    /// A background write failed. The note is unsaved again, and the whole page
+    /// set has to be rewritten because the canvas has already forgotten which
+    /// pages it handed over.
+    fn on_save_error(self: &Rc<Self>, note_id: &str, error: &str) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.pending.insert(note_id.to_string());
+            st.needs_full_save.insert(note_id.to_string());
+        }
+        self.refresh_save_state();
+        self.toast(error);
+        // Try again once the burst that hit the error has died down.
+        self.schedule_autosave();
     }
 
     fn save_now(self: &Rc<Self>) {
@@ -2423,8 +2524,8 @@ impl App {
         }
     }
 
-    /// Write the notes with pending changes. Returns true when everything was
-    /// written.
+    /// Hand the notes with pending changes to the save worker. Returns true when
+    /// everything was queued; nothing is written on this thread.
     fn flush_saves(&self) -> bool {
         let pending: Vec<String> = {
             let mut st = self.state.borrow_mut();
@@ -2441,11 +2542,26 @@ impl App {
             if self.canvas.note_id().as_deref() != Some(id.as_str()) {
                 continue;
             }
-            let saved = self
-                .canvas
-                .save_note(|note, pages| self.store.borrow().save(note, pages));
+            let full = self
+                .state
+                .try_borrow()
+                .map(|st| st.needs_full_save.contains(&id))
+                .unwrap_or(false);
+            // Only the metadata and the changed pages are cloned here; the JSON
+            // and the transaction run on the worker thread.
+            let saved = self.canvas.save_note(|note, pages| {
+                let pages: Vec<usize> = if full {
+                    (0..note.pages.len()).collect()
+                } else {
+                    pages.to_vec()
+                };
+                self.save_worker.submit_note(note, &pages)
+            });
             match saved {
                 Some(Ok(())) => {
+                    if full {
+                        self.state.borrow_mut().needs_full_save.remove(&id);
+                    }
                     self.canvas.with_note(|note| self.update_row(note));
                 }
                 Some(Err(error)) => {
@@ -2463,24 +2579,77 @@ impl App {
         ok
     }
 
-    fn update_view(&self, info: ViewInfo) {
-        self.zoom_label
-            .set_label(&format!("{:.0}%", info.zoom * 100.0));
-        let has_note = info.kind.is_some();
-        self.toolbar.root.set_visible(has_note);
-        self.zoom_pill.set_visible(has_note);
-        self.undo_btn.set_sensitive(info.can_undo);
-        self.redo_btn.set_sensitive(info.can_redo);
-        self.save_btn
-            .set_sensitive(has_note && self.has_pending_changes());
+    /// Queue the pending writes and wait until they are all on disk. Used where
+    /// the database is read straight afterwards, and on the way out.
+    fn flush_saves_and_wait(&self) {
+        self.flush_saves();
+        // A failure is reported through the main loop, so keep it turning while
+        // waiting instead of deadlocking against the callback.
+        let context = glib::MainContext::default();
+        while !self.save_worker.is_flushed() {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Every queued generation is written, so this returns at once.
+        self.save_worker.flush_and_wait();
+    }
 
+    /// Push the derived UI values into the header and the pills, skipping the
+    /// widgets that already show the right value: this runs on every motion
+    /// during a pan or a zoom, so most calls touch nothing at all.
+    fn update_view(&self, info: ViewInfo) {
+        let has_note = info.kind.is_some();
         let show_pages = has_note && info.kind != Some(NoteKind::Infinite);
-        self.page_pill.set_visible(show_pages);
         let pages = info.page_count.max(1);
-        self.page_label
-            .set_label(&format!("{} / {}", info.page.min(pages - 1) + 1, pages));
-        self.add_page_btn
-            .set_visible(info.kind == Some(NoteKind::Paged));
+        let next = LastView {
+            zoom_label: format!("{:.0}%", info.zoom * 100.0),
+            has_note,
+            can_undo: info.can_undo,
+            can_redo: info.can_redo,
+            save_sensitive: has_note && self.has_pending_changes(),
+            show_pages,
+            page_label: format!("{} / {}", info.page.min(pages - 1) + 1, pages),
+            add_page_visible: info.kind == Some(NoteKind::Paged),
+        };
+        // A failed borrow leaves the cache untouched, which only costs a few
+        // redundant widget calls on the next update.
+        let last = self
+            .state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut st| st.last_view.replace(next.clone()));
+
+        if last.as_ref().map(|view| view.zoom_label.as_str())
+            != Some(next.zoom_label.as_str())
+        {
+            self.zoom_label.set_label(&next.zoom_label);
+        }
+        if last.as_ref().map(|view| view.has_note) != Some(next.has_note) {
+            self.toolbar.root.set_visible(next.has_note);
+            self.zoom_pill.set_visible(next.has_note);
+        }
+        if last.as_ref().map(|view| view.can_undo) != Some(next.can_undo) {
+            self.undo_btn.set_sensitive(next.can_undo);
+        }
+        if last.as_ref().map(|view| view.can_redo) != Some(next.can_redo) {
+            self.redo_btn.set_sensitive(next.can_redo);
+        }
+        if last.as_ref().map(|view| view.save_sensitive) != Some(next.save_sensitive) {
+            self.save_btn.set_sensitive(next.save_sensitive);
+        }
+        if last.as_ref().map(|view| view.show_pages) != Some(next.show_pages) {
+            self.page_pill.set_visible(next.show_pages);
+        }
+        if last.as_ref().map(|view| view.page_label.as_str())
+            != Some(next.page_label.as_str())
+        {
+            self.page_label.set_label(&next.page_label);
+        }
+        if last.as_ref().map(|view| view.add_page_visible) != Some(next.add_page_visible) {
+            self.add_page_btn.set_visible(next.add_page_visible);
+        }
 
         // Selecting strokes changes which palette swatches are marked.
         if self.state.borrow().active_tool == Tool::Select {
@@ -2933,7 +3102,7 @@ impl App {
 
     /// Copy a note with its pages, and its PDF background when it has one.
     fn duplicate_note(self: &Rc<Self>, id: &str) {
-        self.flush_saves();
+        self.flush_saves_and_wait();
         let source = match self.store.borrow().load(id) {
             Ok(note) => note,
             Err(error) => {
@@ -2973,7 +3142,7 @@ impl App {
     /// later, so the toast that follows can still put it back.
     fn delete_note(self: &Rc<Self>, id: &str) {
         if self.canvas.note_id().as_deref() == Some(id) {
-            self.flush_saves();
+            self.flush_saves_and_wait();
             self.remember_view();
             self.canvas.set_note(None, None);
         }
