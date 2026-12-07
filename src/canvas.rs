@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cairo::{Context, FontSlant, FontWeight, Format, ImageSurface, Path};
 use gtk::gdk;
@@ -74,6 +74,16 @@ fn pdf_scale_for(zoom: f64) -> f64 {
         .copied()
         .find(|step| *step >= wanted - 1e-9)
         .unwrap_or(*PDF_SCALE_STEPS.last().unwrap())
+}
+
+/// Whether a page still has to be rendered for `target`: it has no bitmap yet,
+/// or only one from an older zoom step. A bitmap of the wrong scale keeps being
+/// drawn, stretched, until its replacement arrives.
+fn pdf_needs_render(pages: &HashMap<usize, CachedPdf>, index: usize, target: f64) -> bool {
+    pages
+        .get(&index)
+        .map(|cached| (cached.scale - target).abs() > 1e-9)
+        .unwrap_or(true)
 }
 
 /// Half-width of a pen stroke at one sample. `base` is the nominal width.
@@ -307,7 +317,21 @@ enum Action {
 
 struct CachedPdf {
     surface: ImageSurface,
+    /// Bitmap scale (see `PDF_SCALE_STEPS`) the surface was rendered at. A page
+    /// rendered for an older zoom step keeps being drawn, stretched, until the
+    /// bitmap for the current step arrives.
+    scale: f64,
 }
+
+thread_local! {
+    /// Main-thread handlers that repaint a canvas when a PDF page lands. The
+    /// render thread only ever carries the numeric token, so nothing in here
+    /// has to be `Send`; the handler holds the weak widget and state handles.
+    static PDF_WAKE_HANDLERS: RefCell<HashMap<u64, Rc<dyn Fn()>>> = RefCell::new(HashMap::new());
+}
+
+/// Token of the next registered PDF wake handler.
+static NEXT_PDF_WAKE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Which pages a save has to write. `All` covers changes that are not about one
 /// page's ink — a fresh note, a page added or removed — where the save cannot
@@ -394,8 +418,9 @@ struct State {
     /// Bumped whenever the rendered bitmaps are thrown away, so late results
     /// for the previous zoom are ignored.
     pdf_generation: u64,
-    /// Whether a timer is already watching for finished pages.
-    pdf_polling: bool,
+    /// Keeps the render thread's wake callback registered while this canvas
+    /// lives; the notifier list only holds it weakly.
+    pdf_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 
     on_changed: Option<Rc<dyn Fn()>>,
     on_view: Option<Rc<dyn Fn(ViewInfo)>>,
@@ -451,7 +476,7 @@ impl State {
             pdf_scale: 0.0,
             pdf_pending: HashSet::new(),
             pdf_generation: 0,
-            pdf_polling: false,
+            pdf_wake: None,
             on_changed: None,
             on_view: None,
         }
@@ -778,6 +803,17 @@ impl State {
 pub struct Canvas {
     pub area: gtk::DrawingArea,
     state: Rc<RefCell<State>>,
+    /// Token of this canvas's PDF wake handler, so it can be unregistered.
+    pdf_wake_token: u64,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // Nothing is left to wake once the widget is gone.
+        pdf::clear_on_rendered();
+        self.state.borrow_mut().pdf_wake = None;
+        PDF_WAKE_HANDLERS.with(|handlers| handlers.borrow_mut().remove(&self.pdf_wake_token));
+    }
 }
 
 impl Canvas {
@@ -794,6 +830,41 @@ impl Canvas {
         let cursor = gdk::Cursor::from_texture(&texture, 0, 0, None);
         area.set_cursor(Some(&cursor));
         let state = Rc::new(RefCell::new(State::new()));
+
+        // The render thread wakes this canvas when a PDF page lands, so no
+        // timer has to poll for finished pages. Only a token crosses the thread
+        // boundary; the handler itself stays on the main thread.
+        let pdf_wake_token = NEXT_PDF_WAKE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        {
+            let weak_state = Rc::downgrade(&state);
+            let weak_area = area.downgrade();
+            PDF_WAKE_HANDLERS.with(|handlers| {
+                handlers.borrow_mut().insert(
+                    pdf_wake_token,
+                    Rc::new(move || {
+                        let (Some(state), Some(area)) = (weak_state.upgrade(), weak_area.upgrade())
+                        else {
+                            return;
+                        };
+                        if collect_rendered_pages(&state) {
+                            area.queue_draw();
+                        }
+                    }),
+                );
+            });
+        }
+        state.borrow_mut().pdf_wake = Some(pdf::set_on_rendered(move || {
+            glib::MainContext::default().invoke(move || {
+                // Open a new wake window: a page finishing from here on has to
+                // wake us again.
+                pdf::take_wake();
+                let handler = PDF_WAKE_HANDLERS
+                    .with(|handlers| handlers.borrow().get(&pdf_wake_token).cloned());
+                if let Some(handler) = handler {
+                    handler();
+                }
+            });
+        }));
 
         area.set_draw_func({
             let state = state.clone();
@@ -1348,7 +1419,11 @@ impl Canvas {
             }
         });
 
-        Self { area, state }
+        Self {
+            area,
+            state,
+            pdf_wake_token,
+        }
     }
 
     pub fn set_callbacks<F, V>(&self, on_changed: F, on_view: V)
@@ -3349,7 +3424,6 @@ fn clamp_translation(bounds: Rect, target: Rect, dx: f64, dy: f64) -> (f64, f64)
 #[allow(unused_must_use)]
 fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i32, h: i32) {
     let mut pending_view = false;
-    let watch_pdf;
     {
         let mut s = state.borrow_mut();
         if s.width != w || s.height != h {
@@ -3420,66 +3494,40 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             s.draw_scene(ctx, w as f64, h as f64, sf as f64);
         }
         s.draw_overlay(ctx);
-        // A page still being rendered will need a repaint once it lands, so
-        // watch for it unless a watch is already running.
-        watch_pdf = !s.pdf_pending.is_empty() && !s.pdf_polling;
-        if watch_pdf {
-            s.pdf_polling = true;
-        }
     }
     if pending_view {
         emit_view(state);
     }
-    if watch_pdf {
-        watch_rendered_pages(area, state);
-    }
 }
 
-/// Collect PDF pages from the render thread until none are outstanding. Each
-/// page that arrives marks the frame dirty, so the blank paper it was showing
-/// fills in without waiting for the next input event.
-fn watch_rendered_pages(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
-    let weak = Rc::downgrade(state);
-    let area = area.downgrade();
-    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
-        let Some(state) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let mut arrived = false;
-        while let Some(done) = pdf::next_rendered() {
-            let mut s = state.borrow_mut();
-            if done.generation != s.pdf_generation {
-                // Rendered for a zoom or note that has already been replaced.
-                continue;
-            }
-            s.pdf_pending.remove(&(done.generation, done.index));
-            if let Some(page) = done.page {
-                s.pdf_pages.insert(
-                    done.index,
-                    CachedPdf {
-                        surface: page.into_inner(),
-                    },
-                );
-                s.cache_dirty = true;
-                arrived = true;
-            }
+/// Take every PDF page the render thread has finished and swap it into the
+/// cache, replacing the stretched bitmap of the previous zoom step. Returns
+/// whether a page landed, so the caller repaints once for the whole batch.
+///
+/// This runs on the main thread, woken by the render thread through
+/// `pdf::set_on_rendered`, so no timer has to poll for finished pages.
+fn collect_rendered_pages(state: &Rc<RefCell<State>>) -> bool {
+    let mut arrived = false;
+    while let Some(done) = pdf::next_rendered() {
+        let mut s = state.borrow_mut();
+        if done.generation != s.pdf_generation {
+            // Rendered for a zoom or note that has already been replaced.
+            continue;
         }
-        let idle = {
-            let mut s = state.borrow_mut();
-            s.pdf_polling = !s.pdf_pending.is_empty();
-            s.pdf_pending.is_empty()
-        };
-        if arrived {
-            if let Some(area) = area.upgrade() {
-                area.queue_draw();
-            }
+        s.pdf_pending.remove(&(done.generation, done.index));
+        if let Some(page) = done.page {
+            s.pdf_pages.insert(
+                done.index,
+                CachedPdf {
+                    surface: page.into_inner(),
+                    scale: done.scale,
+                },
+            );
+            s.cache_dirty = true;
+            arrived = true;
         }
-        if idle {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
-    });
+    }
+    arrived
 }
 
 /// Space between the printed lines of a ruled, grid or dotted sheet.
@@ -3971,10 +4019,7 @@ impl State {
         };
         let target = pdf_scale_for(self.camera.zoom * sf);
         if self.pdf_scale <= 0.0 || (target - self.pdf_scale).abs() > 1e-9 {
-            self.pdf_pages.clear();
-            self.pdf_pending.clear();
-            self.pdf_generation = self.pdf_generation.wrapping_add(1);
-            self.pdf_scale = target;
+            self.begin_pdf_scale_step(target);
         }
         let z = self.camera.zoom;
         let x0 = (0.0 - self.camera.tx) / z;
@@ -4000,7 +4045,9 @@ impl State {
             .retain(|(_, index)| (lo..=hi).contains(index));
 
         for &index in &visible {
-            if self.pdf_pages.contains_key(&index) || self.pdf_pending.len() >= PDF_MAX_PENDING {
+            if !pdf_needs_render(&self.pdf_pages, index, target)
+                || self.pdf_pending.len() >= PDF_MAX_PENDING
+            {
                 continue;
             }
             let key = (self.pdf_generation, index);
@@ -4012,8 +4059,19 @@ impl State {
                 index,
                 generation: self.pdf_generation,
                 width_px: PAGE_WIDTH * target,
+                scale: target,
             });
         }
+    }
+
+    /// Start rendering for a new zoom step. The bitmaps already on screen are
+    /// kept — `draw_page_card` stretches them to the page rect — so zooming
+    /// shows the previous sharpness instead of blank paper until the render
+    /// thread replaces each page with its sharper version.
+    fn begin_pdf_scale_step(&mut self, target: f64) {
+        self.pdf_pending.clear();
+        self.pdf_generation = self.pdf_generation.wrapping_add(1);
+        self.pdf_scale = target;
     }
 
     fn ensure_path(&mut self, page: usize, index: usize) -> Option<&CachedPath> {
@@ -5066,6 +5124,36 @@ mod tests {
         // shrinking back, which keeps text readable when zoomed far in.
         assert_eq!(pdf_scale_for(6.0), 4.0);
         assert_eq!(pdf_scale_for(0.1), 0.5);
+    }
+
+    #[test]
+    fn a_zoom_step_keeps_the_bitmaps_already_on_screen() {
+        let mut state = State::new();
+        state.note = Some(Note::new(NoteKind::Pdf, "test"));
+        state.pdf_pages.insert(
+            0,
+            CachedPdf {
+                surface: ImageSurface::create(Format::ARgb32, 8, 8).unwrap(),
+                scale: 1.0,
+            },
+        );
+        state.pdf_scale = 1.0;
+        state.pdf_pending.insert((0, 0));
+        let generation = state.pdf_generation;
+
+        // Zooming to a sharper step asks for a new render but keeps the softer
+        // bitmap, so no page blanks out while the render thread works.
+        state.begin_pdf_scale_step(1.4);
+        assert_eq!(state.pdf_scale, 1.4);
+        assert_ne!(state.pdf_generation, generation);
+        assert!(state.pdf_pending.is_empty());
+        assert_eq!(state.pdf_pages.len(), 1);
+        assert_eq!(state.pdf_pages[&0].scale, 1.0);
+        assert!(pdf_needs_render(&state.pdf_pages, 0, 1.4));
+        // A page rendered at the current step is not queued again, and a page
+        // that was never cached always is.
+        assert!(!pdf_needs_render(&state.pdf_pages, 0, 1.0));
+        assert!(pdf_needs_render(&state.pdf_pages, 1, 1.0));
     }
 
     fn state_with_stroke() -> State {
