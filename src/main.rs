@@ -4,6 +4,7 @@ mod export;
 mod icons;
 mod model;
 mod pdf;
+mod spatial;
 mod store;
 
 use gtk::gdk;
