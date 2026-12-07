@@ -3854,7 +3854,6 @@ fn collect_rendered_pages(state: &Rc<RefCell<State>>) -> bool {
             // Rendered for a zoom or note that has already been replaced.
             continue;
         }
-        }
         s.pdf_pending.remove(&(done.generation, done.index));
         if let Some(page) = done.page {
             s.pdf_pages.insert(
