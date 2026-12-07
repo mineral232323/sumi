@@ -6,6 +6,7 @@ mod model;
 mod pdf;
 mod spatial;
 mod store;
+mod tiles;
 
 use gtk::gdk;
 use gtk::glib;
