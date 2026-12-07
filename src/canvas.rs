@@ -29,6 +29,11 @@ const MITER_LIMIT: f64 = 2.5;
 /// enough that a curve stays smooth, coarse enough to keep the path small.
 const OUTLINE_SPACING: f64 = 0.75;
 
+/// Screen-space spacing the in-progress stroke is outlined at, in device pixels
+/// per sample: rough enough to keep the pen responsive, and refined to
+/// `OUTLINE_SPACING` when the stroke is committed.
+const LIVE_OUTLINE_SPACING: f64 = 2.5;
+
 /// How many undo steps are kept. Ink actions are small, but a long session
 /// would otherwise grow the stack without limit.
 const UNDO_LIMIT: usize = 400;
@@ -206,6 +211,59 @@ impl Default for Camera {
     }
 }
 
+impl Camera {
+    /// Whether the view has arrived: the difference to `other` is below what
+    /// one device pixel can show, so snapping cannot be seen.
+    fn is_settled_on(&self, other: &Camera) -> bool {
+        (self.tx - other.tx).abs() < 0.2
+            && (self.ty - other.ty).abs() < 0.2
+            && (self.zoom - other.zoom).abs() < 0.0005
+    }
+}
+
+/// The camera a zoom lands on: `zoom` about the screen point `(sx, sy)`, so the
+/// world under the pointer stays put.
+fn zoomed_camera(camera: Camera, zoom: f64, sx: f64, sy: f64) -> Camera {
+    let zoom = zoom.clamp(0.15, 4.0);
+    let wx = (sx - camera.tx) / camera.zoom.max(1e-6);
+    let wy = (sy - camera.ty) / camera.zoom.max(1e-6);
+    Camera {
+        tx: sx - wx * zoom,
+        ty: sy - wy * zoom,
+        zoom,
+    }
+}
+
+/// Where the camera is heading and what is driving it there: a VSync tick
+/// callback easing toward `target`, the pan velocity left over from a drag, and
+/// the one-shot debounce that re-renders the cache at full quality once a zoom
+/// stops.
+struct CameraAnim {
+    target: Camera,
+    /// Pan inertia in screen px per second.
+    velocity: (f64, f64),
+    tick_id: Option<gtk::TickCallbackId>,
+    zoom_debounce: Option<glib::SourceId>,
+    /// A zoom gesture or its interpolation is in flight: the cached frame is
+    /// scaled instead of rebuilt.
+    is_zooming: bool,
+    /// Frame clock time of the last tick, to derive `dt`.
+    last_tick: Option<i64>,
+}
+
+impl Default for CameraAnim {
+    fn default() -> Self {
+        Self {
+            target: Camera::default(),
+            velocity: (0.0, 0.0),
+            tick_id: None,
+            zoom_debounce: None,
+            is_zooming: false,
+            last_tick: None,
+        }
+    }
+}
+
 enum Interaction {
     None,
     Stroke {
@@ -246,11 +304,6 @@ enum Interaction {
         ids: Vec<u64>,
         originals: Vec<(usize, Stroke)>,
     },
-}
-
-enum LiveItem {
-    Stroke(Stroke),
-    Erase(Vec<usize>),
 }
 
 /// A built cairo path plus the world-space bounds it covers, so a redraw can
@@ -386,10 +439,18 @@ struct State {
     clipboard: Vec<Stroke>,
 
     cache: Option<ImageSurface>,
+    /// Second frame buffer, swapped with `cache` so a panned frame reuses the
+    /// surface that was on screen instead of allocating a new one.
+    cache_spare: Option<ImageSurface>,
     cache_dirty: bool,
     /// Camera the current cache was rendered with, so a pure pan can blit the
     /// old cache shifted instead of re-rendering the whole scene.
     cache_camera: Camera,
+    /// Camera interpolation, zoom debounce and pan inertia.
+    anim: CameraAnim,
+    /// Scratch points for the in-progress stroke, so drawing it does not
+    /// allocate a copy of the stroke on every motion event.
+    live_points: RefCell<Vec<Point>>,
     /// Cached paper gradient for the infinite canvas, keyed by viewport size
     /// and theme.
     background: Option<(bool, ImageSurface)>,
@@ -461,8 +522,11 @@ impl State {
             selection_page: None,
             clipboard: Vec::new(),
             cache: None,
+            cache_spare: None,
             cache_dirty: true,
             cache_camera: Camera::default(),
+            anim: CameraAnim::default(),
+            live_points: RefCell::new(Vec::new()),
             background: None,
             grid_tile: None,
             damage: None,
@@ -544,7 +608,15 @@ impl State {
             .unwrap_or(0)
     }
 
+    /// Camera that frames the whole note, leaving `camera` as it was when the
+    /// canvas is too small to fit anything.
     fn fit_camera(&mut self) {
+        self.compute_fit_camera();
+        // Nothing is animating toward the old view any more.
+        self.anim.target = self.camera;
+    }
+
+    fn compute_fit_camera(&mut self) {
         let w = self.width as f64;
         let h = self.height as f64;
         if w < 2.0 || h < 2.0 {
@@ -578,24 +650,25 @@ impl State {
         self.camera = Camera { tx, ty, zoom };
     }
 
-    fn go_to_page(&mut self, index: usize) {
-        let Some(rect) = self.layout.get(index).copied() else {
-            return;
-        };
+    /// Camera that brings page `index` into view at the current zoom.
+    fn page_camera(&self, index: usize) -> Option<Camera> {
+        let rect = self.layout.get(index).copied()?;
         let w = self.width as f64;
         let h = self.height as f64;
         let zoom = self.camera.zoom;
-        self.camera.tx = (w - rect.w * zoom) * 0.5 - rect.x * zoom;
-        self.camera.ty = (h - rect.h * zoom) * 0.5 - rect.y * zoom;
-        self.cache_dirty = true;
+        Some(Camera {
+            tx: (w - rect.w * zoom) * 0.5 - rect.x * zoom,
+            ty: (h - rect.h * zoom) * 0.5 - rect.y * zoom,
+            zoom,
+        })
     }
 
-    fn zoom_at(&mut self, new_zoom: f64, sx: f64, sy: f64) {
-        let new_zoom = new_zoom.clamp(0.15, 4.0);
-        let (wx, wy) = self.screen_to_world(sx, sy);
-        self.camera.zoom = new_zoom;
-        self.camera.tx = sx - wx * new_zoom;
-        self.camera.ty = sy - wy * new_zoom;
+    fn go_to_page(&mut self, index: usize) {
+        let Some(camera) = self.page_camera(index) else {
+            return;
+        };
+        self.camera = camera;
+        self.anim.target = camera;
         self.cache_dirty = true;
     }
 
@@ -823,7 +896,8 @@ impl Canvas {
         area.set_vexpand(true);
         area.set_focusable(true);
         area.add_css_class("sumi-canvas");
-        // Invisible cursor: the canvas draws its own tool ring.
+        // Invisible cursor until the tool ring is drawn into the first frame's
+        // cursor icon.
         let blank = glib::Bytes::from_static(&[0, 0, 0, 0]);
         let texture =
             gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8Premultiplied, &blank, 4);
@@ -873,26 +947,21 @@ impl Canvas {
             }
         });
 
-        // Hover / cursor position.
+        // Hover / cursor position. The tool ring is the window cursor, so a
+        // move only records where the pointer is and never repaints.
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion({
             let state = state.clone();
-            let area_w = area.downgrade();
             move |controller, x, y| {
                 let is_touch = controller
                     .current_event_device()
                     .map(|d| d.source() == gdk::InputSource::Touchscreen)
                     .unwrap_or(false);
-                if let Some(area) = area_w.upgrade() {
-                    let mut s = state.borrow_mut();
-                    s.cursor = if is_touch { None } else { Some((x, y)) };
-                    drop(s);
-                    if !is_touch {
-                        area.queue_draw();
-                    }
-                }
+                let mut s = state.borrow_mut();
+                s.cursor = if is_touch { None } else { Some((x, y)) };
             }
         });
+
         motion.connect_leave({
             let state = state.clone();
             let area_w = area.downgrade();
@@ -1145,10 +1214,12 @@ impl Canvas {
                 }
             }
         });
+        let sample_cell = Rc::new(Cell::new(DragSample::default()));
         drag.connect_drag_update({
             let state = state.clone();
             let area_w = area.downgrade();
             let drag_origin = drag_origin.clone();
+            let sample = sample_cell.clone();
             move |_g, ox, oy| {
                 if let Some(area) = area_w.upgrade() {
                     let start = drag_origin.get();
@@ -1164,6 +1235,12 @@ impl Canvas {
                         }
                         s.cursor = Some((x, y));
                         pointer_move(&mut s, x, y, 0.5);
+                        // Space / hand-tool pans are tracked for their inertia.
+                        if matches!(&s.interaction, Interaction::Pan { .. }) {
+                            let mut drag = sample.get();
+                            drag_sample(&mut drag, ox, oy);
+                            sample.set(drag);
+                        }
                     }
                     area.queue_draw();
                 }
@@ -1173,10 +1250,14 @@ impl Canvas {
             let state = state.clone();
             let area_w = area.downgrade();
             let drag_origin = drag_origin.clone();
+            let sample = sample_cell.clone();
             move |_g, ox, oy| {
+                let velocity = sample.get().velocity;
+                sample.set(DragSample::default());
                 if let Some(area) = area_w.upgrade() {
                     let start = drag_origin.get();
                     let (x, y) = (start.0 + ox, start.1 + oy);
+                    let mut flung = false;
                     let changed = {
                         let mut s = state.borrow_mut();
                         if matches!(&s.interaction, Interaction::None) {
@@ -1184,8 +1265,17 @@ impl Canvas {
                             return;
                         }
                         s.touch_suppressed = false;
-                        pointer_up(&mut s, x, y, 0.5)
+                        let was_panning = matches!(&s.interaction, Interaction::Pan { .. });
+                        let changed = pointer_up(&mut s, x, y, 0.5);
+                        if was_panning {
+                            start_pan_inertia(&mut s, velocity);
+                            flung = true;
+                        }
+                        changed
                     };
+                    if flung {
+                        ensure_camera_tick(&area, &state);
+                    }
                     area.queue_draw();
                     if changed {
                         notify_changed(&state);
@@ -1231,9 +1321,11 @@ impl Canvas {
         // Middle-button drag pans.
         let middle = gtk::GestureDrag::new();
         middle.set_button(2);
+        let middle_sample = Rc::new(Cell::new(DragSample::default()));
         middle.connect_drag_begin({
             let state = state.clone();
             let area_w = area.downgrade();
+            let sample = middle_sample.clone();
             move |g, x, y| {
                 // A stylus barrel button also reports as a middle click.
                 let is_pen = g
@@ -1247,12 +1339,15 @@ impl Canvas {
                     return;
                 }
                 if let Some(area) = area_w.upgrade() {
+                    sample.set(DragSample::default());
                     let mut s = state.borrow_mut();
                     if matches!(&s.interaction, Interaction::None | Interaction::Pan { .. }) {
                         s.interaction = Interaction::Pan {
                             start: (x, y),
                             camera: s.camera,
                         };
+                        // A flick that starts here must not inherit the last one.
+                        s.anim.velocity = (0.0, 0.0);
                     }
                     drop(s);
                     area.queue_draw();
@@ -1262,8 +1357,12 @@ impl Canvas {
         middle.connect_drag_update({
             let state = state.clone();
             let area_w = area.downgrade();
+            let sample = middle_sample.clone();
             move |_g, ox, oy| {
                 if let Some(area) = area_w.upgrade() {
+                    let mut drag = sample.get();
+                    drag_sample(&mut drag, ox, oy);
+                    sample.set(drag);
                     {
                         let mut s = state.borrow_mut();
                         let camera = if let Interaction::Pan { camera, .. } = &s.interaction {
@@ -1274,6 +1373,7 @@ impl Canvas {
                         if let Some(camera) = camera {
                             s.camera.tx = camera.tx + ox;
                             s.camera.ty = camera.ty + oy;
+                            s.anim.target = s.camera;
                             s.cache_dirty = true;
                         }
                     }
@@ -1285,13 +1385,22 @@ impl Canvas {
         middle.connect_drag_end({
             let state = state.clone();
             let area_w = area.downgrade();
+            let sample = middle_sample.clone();
             move |_g, _, _| {
+                let velocity = sample.get().velocity;
                 if let Some(area) = area_w.upgrade() {
-                    let mut s = state.borrow_mut();
-                    if matches!(&s.interaction, Interaction::Pan { .. }) {
-                        s.interaction = Interaction::None;
+                    let panning = {
+                        let mut s = state.borrow_mut();
+                        let panning = matches!(&s.interaction, Interaction::Pan { .. });
+                        if panning {
+                            s.interaction = Interaction::None;
+                            start_pan_inertia(&mut s, velocity);
+                        }
+                        panning
+                    };
+                    if panning {
+                        ensure_camera_tick(&area, &state);
                     }
-                    drop(s);
                     area.queue_draw();
                 }
             }
@@ -1343,9 +1452,13 @@ impl Canvas {
                             s.camera.zoom = new_zoom;
                             s.camera.tx = center.0 - wx * new_zoom;
                             s.camera.ty = center.1 - wy * new_zoom;
+                            // The fingers move the camera 1:1; the cached frame
+                            // is scaled under them and rebuilt once they stop.
+                            s.anim.target = s.camera;
                             s.cache_dirty = true;
                         }
                     }
+                    arm_zoom_debounce(&area, &state);
                     area.queue_draw();
                     emit_view(&state);
                 }
@@ -1387,17 +1500,27 @@ impl Canvas {
                         .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
                     {
                         let mut s = state.borrow_mut();
+                        // A wheel event only moves the camera target; the tick
+                        // callback eases the view there on the next frames.
+                        if s.anim.tick_id.is_none() {
+                            s.anim.target = s.camera;
+                        }
+                        s.anim.velocity = (0.0, 0.0);
                         if zooming {
                             let factor = (-dy * 0.12).exp();
-                            let z = s.camera.zoom * factor;
-                            s.zoom_at(z, sx, sy);
+                            s.anim.target =
+                                zoomed_camera(s.anim.target, s.anim.target.zoom * factor, sx, sy);
                         } else {
                             let k = if dy.abs() < 4.0 { 26.0 } else { 1.0 };
-                            s.camera.tx -= dx * k;
-                            s.camera.ty -= dy * k;
-                            s.cache_dirty = true;
+                            s.anim.target.tx -= dx * k;
+                            s.anim.target.ty -= dy * k;
                         }
+                        s.anim.last_tick = None;
                     }
+                    if zooming {
+                        arm_zoom_debounce(&area, &state);
+                    }
+                    ensure_camera_tick(&area, &state);
                     area.queue_draw();
                     emit_view(&state);
                 }
@@ -1419,6 +1542,10 @@ impl Canvas {
             }
         });
 
+        {
+            let s = state.borrow();
+            s.update_cursor_icon(&area);
+        }
         Self {
             area,
             state,
@@ -1492,6 +1619,7 @@ impl Canvas {
                 s.needs_fit = false;
             }
         }
+        self.refresh_cursor();
         self.area.queue_draw();
         emit_view(&self.state);
     }
@@ -1575,15 +1703,17 @@ impl Canvas {
 
     /// Jump to a page by index, used by the page list.
     pub fn goto_page(&self, index: usize) {
-        {
-            let mut s = self.state.borrow_mut();
+        let target = {
+            let s = self.state.borrow();
             if index >= s.layout.len() {
                 return;
             }
-            s.go_to_page(index);
-        }
-        self.area.queue_draw();
-        emit_view(&self.state);
+            s.page_camera(index)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.glide_to(target);
     }
 
     /// Put a blank page next to the one on screen.
@@ -1880,7 +2010,14 @@ impl Canvas {
                 s.clear_selection();
             }
         }
+        self.refresh_cursor();
         self.area.queue_draw();
+    }
+
+    /// Redraw the tool ring the window cursor shows.
+    fn refresh_cursor(&self) {
+        let s = self.state.borrow();
+        s.update_cursor_icon(&self.area);
     }
 
     pub fn clear_selection(&self) {
@@ -2089,14 +2226,17 @@ impl Canvas {
 
     pub fn set_pen_size(&self, size: f64) {
         self.state.borrow_mut().pen_size = size;
+        self.refresh_cursor();
     }
 
     pub fn set_highlighter_size(&self, size: f64) {
         self.state.borrow_mut().highlighter_size = size;
+        self.refresh_cursor();
     }
 
     pub fn set_eraser_size(&self, size: f64) {
         self.state.borrow_mut().eraser_size = size;
+        self.refresh_cursor();
     }
 
     pub fn set_shape_kind(&self, kind: ShapeKind) {
@@ -2119,6 +2259,7 @@ impl Canvas {
 
     pub fn set_space_down(&self, down: bool) {
         self.state.borrow_mut().space_down = down;
+        self.refresh_cursor();
     }
 
     /// Handle a button that a Bluetooth pen reports as a keyboard key.
@@ -2158,33 +2299,41 @@ impl Canvas {
     }
 
     pub fn zoom_in(&self) {
-        let (sx, sy) = self.view_center();
-        {
-            let mut s = self.state.borrow_mut();
-            let z = s.camera.zoom * 1.2;
-            s.zoom_at(z, sx, sy);
-        }
-        self.area.queue_draw();
-        emit_view(&self.state);
+        self.zoom_by(1.2);
     }
 
     pub fn zoom_out(&self) {
-        let (sx, sy) = self.view_center();
-        {
-            let mut s = self.state.borrow_mut();
-            let z = s.camera.zoom / 1.2;
-            s.zoom_at(z, sx, sy);
-        }
-        self.area.queue_draw();
-        emit_view(&self.state);
+        self.zoom_by(1.0 / 1.2);
     }
 
     pub fn zoom_reset(&self) {
         let (sx, sy) = self.view_center();
+        self.zoom_target(|base| zoomed_camera(base, 1.0, sx, sy));
+    }
+
+    /// Set the zoom the view is heading for and let the tick callback ease the
+    /// camera there, so a button press never costs a full re-render.
+    fn zoom_by(&self, factor: f64) {
+        let (sx, sy) = self.view_center();
+        self.zoom_target(|base| zoomed_camera(base, base.zoom * factor, sx, sy));
+    }
+
+    fn zoom_target(&self, next: impl FnOnce(Camera) -> Camera) {
         {
             let mut s = self.state.borrow_mut();
-            s.zoom_at(1.0, sx, sy);
+            // Repeated clicks compound on the target, not on the frame the
+            // interpolation has reached so far.
+            let base = if s.anim.is_zooming {
+                s.anim.target
+            } else {
+                s.camera
+            };
+            s.anim.target = next(base);
+            s.anim.velocity = (0.0, 0.0);
+            s.anim.last_tick = None;
         }
+        arm_zoom_debounce(&self.area, &self.state);
+        ensure_camera_tick(&self.area, &self.state);
         self.area.queue_draw();
         emit_view(&self.state);
     }
@@ -2195,21 +2344,37 @@ impl Canvas {
             s.fit_camera();
             s.cache_dirty = true;
         }
+        self.refresh_cursor();
         self.area.queue_draw();
         emit_view(&self.state);
     }
 
     pub fn step_page(&self, delta: isize) {
-        {
-            let mut s = self.state.borrow_mut();
+        let target = {
+            let s = self.state.borrow();
             let current = s.current_page() as isize;
             let count = s.layout.len() as isize;
             if count == 0 {
                 return;
             }
             let next = (current + delta).clamp(0, count - 1) as usize;
-            s.go_to_page(next);
+            s.page_camera(next)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.glide_to(target);
+    }
+
+    /// Move the view toward `target` on the next frames instead of jumping.
+    fn glide_to(&self, target: Camera) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.anim.target = target;
+            s.anim.velocity = (0.0, 0.0);
+            s.anim.last_tick = None;
         }
+        ensure_camera_tick(&self.area, &self.state);
         self.area.queue_draw();
         emit_view(&self.state);
     }
@@ -2594,6 +2759,9 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
             start: (x, y),
             camera: s.camera,
         };
+        // A new gesture takes over from whatever the view was easing toward.
+        s.anim.velocity = (0.0, 0.0);
+        s.anim.target = s.camera;
         return;
     }
     if tool == Tool::Eraser {
@@ -2875,6 +3043,7 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
         Interaction::Pan { start, camera } => {
             s.camera.tx = camera.tx + (x - start.0);
             s.camera.ty = camera.ty + (y - start.1);
+            s.anim.target = s.camera;
             s.cache_dirty = true;
         }
         Interaction::Pinch { .. } | Interaction::None => {}
@@ -3447,7 +3616,11 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             s.cache = None;
             s.cache_dirty = true;
         }
-        if s.cache_dirty {
+        // While a zoom gesture or its interpolation is in flight the cached
+        // frame is scaled about the new camera instead of being rebuilt, so one
+        // pinch costs one redraw at the end rather than one per frame.
+        let zoom_transform = s.anim.is_zooming && s.cache.is_some();
+        if s.cache_dirty && !zoom_transform {
             let dpr = sf as f64;
             // Cheapest path first: the camera did not move and only a known
             // region changed, so paint that region straight into the existing
@@ -3465,14 +3638,13 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
                 let region = s.damage.take().unwrap();
                 let cache = s.cache.as_ref().unwrap();
                 if let Ok(cache_ctx) = Context::new(cache) {
-                    cache_ctx.set_antialias(cairo::Antialias::Best);
+                    let quality = s.repaint_quality();
+                    cache_ctx.set_antialias(quality);
                     cache_ctx.scale(dpr, dpr);
                     s.repaint_region(&cache_ctx, w, h, dpr, region);
                 }
                 s.cache_dirty = false;
-            } else if let Ok(surface) =
-                ImageSurface::create(Format::ARgb32, (w * sf).max(1), (h * sf).max(1))
-            {
+            } else if let Some(surface) = s.take_cache_surface((w * sf).max(1), (h * sf).max(1)) {
                 let same_size = s
                     .cache
                     .as_ref()
@@ -3485,11 +3657,36 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
             }
         }
         if let Some(cache) = &s.cache {
-            ctx.save();
-            ctx.scale(1.0 / sf as f64, 1.0 / sf as f64);
-            let _ = ctx.set_source_surface(cache, 0.0, 0.0);
-            let _ = ctx.paint();
-            ctx.restore();
+            if zoom_transform {
+                // The cached frame was rendered at `cache_camera`; lay it where
+                // the current camera puts it with one scale and one shift.
+                let ratio = s.camera.zoom / s.cache_camera.zoom.max(1e-9);
+                let dx = s.camera.tx - s.cache_camera.tx * ratio;
+                let dy = s.camera.ty - s.cache_camera.ty * ratio;
+                ctx.save();
+                // Zooming out leaves uncovered margins, so the paper colour
+                // goes underneath the scaled frame.
+                let dark = style_is_dark();
+                if dark {
+                    ctx.set_source_rgb(0.075, 0.08, 0.09);
+                } else {
+                    ctx.set_source_rgb(0.918, 0.914, 0.894);
+                }
+                let _ = ctx.paint();
+                ctx.translate(dx, dy);
+                let scale = ratio / sf as f64;
+                ctx.scale(scale, scale);
+                let _ = ctx.set_source_surface(cache, 0.0, 0.0);
+                ctx.source().set_filter(cairo::Filter::Fast);
+                let _ = ctx.paint();
+                ctx.restore();
+            } else {
+                ctx.save();
+                ctx.scale(1.0 / sf as f64, 1.0 / sf as f64);
+                let _ = ctx.set_source_surface(cache, 0.0, 0.0);
+                let _ = ctx.paint();
+                ctx.restore();
+            }
         } else {
             s.draw_scene(ctx, w as f64, h as f64, sf as f64);
         }
@@ -3498,6 +3695,149 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
     if pending_view {
         emit_view(state);
     }
+}
+
+/// Mark the view as zooming and restart the one-shot timer that rebuilds the
+/// cache at full quality once the zoom stops. Until it fires the frame is
+/// scaled instead of re-rendered.
+fn arm_zoom_debounce(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+    let weak = Rc::downgrade(state);
+    let area = area.downgrade();
+    let mut s = state.borrow_mut();
+    s.anim.is_zooming = true;
+    if let Some(timer) = s.anim.zoom_debounce.take() {
+        timer.remove();
+    }
+    s.anim.zoom_debounce = Some(glib::timeout_add_local_once(
+        std::time::Duration::from_millis(100),
+        move || {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut s = state.borrow_mut();
+                s.anim.zoom_debounce = None;
+                s.anim.is_zooming = false;
+                s.cache_dirty = true;
+            }
+            if let Some(area) = area.upgrade() {
+                let s = state.borrow();
+                s.update_cursor_icon(&area);
+                drop(s);
+                area.queue_draw();
+            }
+        },
+    ));
+}
+
+/// Start easing the camera toward `anim.target` on the next frame, unless a
+/// tick callback is already running.
+fn ensure_camera_tick(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+    if state.borrow().anim.tick_id.is_some() {
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    let id = area.add_tick_callback(move |area, clock| {
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        camera_tick(area, &state, clock.frame_time())
+    });
+    state.borrow_mut().anim.tick_id = Some(id);
+}
+
+/// One frame of camera interpolation: coast out the pan velocity, ease the
+/// camera toward its target with an exponential decay, and snap once the
+/// remaining distance is below what a pixel can show.
+fn camera_tick(
+    area: &gtk::DrawingArea,
+    state: &Rc<RefCell<State>>,
+    frame_time: i64,
+) -> glib::ControlFlow {
+    let mut settled = false;
+    {
+        let mut s = state.borrow_mut();
+        let dt = match s.anim.last_tick {
+            Some(last) if frame_time > last => ((frame_time - last) as f64 / 1e6).clamp(0.001, 0.05),
+            _ => 1.0 / 60.0,
+        };
+        s.anim.last_tick = Some(frame_time);
+
+        let mut target = s.anim.target;
+        let mut velocity = s.anim.velocity;
+        if velocity.0 != 0.0 || velocity.1 != 0.0 {
+            target.tx += velocity.0 * dt;
+            target.ty += velocity.1 * dt;
+            // Friction, so a flick coasts for about a second and then stops.
+            let decay = (-dt * 3.5).exp();
+            velocity = (velocity.0 * decay, velocity.1 * decay);
+            if velocity.0.hypot(velocity.1) < 20.0 {
+                velocity = (0.0, 0.0);
+            }
+        }
+        s.anim.target = target;
+        s.anim.velocity = velocity;
+
+        let alpha = 1.0 - (-dt * 20.0).exp();
+        let mut camera = s.camera;
+        camera.tx += (target.tx - camera.tx) * alpha;
+        camera.ty += (target.ty - camera.ty) * alpha;
+        camera.zoom += (target.zoom - camera.zoom) * alpha;
+        s.camera = camera;
+        s.cache_dirty = true;
+
+        if camera.is_settled_on(&target) && velocity == (0.0, 0.0) {
+            s.camera = target;
+            // The last frame of a zoom interpolation is drawn at full quality.
+            s.anim.is_zooming = false;
+            s.anim.last_tick = None;
+            s.anim.tick_id = None;
+            settled = true;
+        }
+    }
+    if settled {
+        let s = state.borrow();
+        s.update_cursor_icon(area);
+        drop(s);
+    }
+    area.queue_draw();
+    emit_view(state);
+    if settled {
+        glib::ControlFlow::Break
+    } else {
+        glib::ControlFlow::Continue
+    }
+}
+
+/// Last drag sample, kept so the pan velocity left over at drag end can be
+/// turned into inertia.
+#[derive(Clone, Copy, Default)]
+struct DragSample {
+    last: (f64, f64),
+    time: f64,
+    velocity: (f64, f64),
+}
+
+/// Record one drag sample and return the velocity it implies, in px per second.
+fn drag_sample(sample: &mut DragSample, ox: f64, oy: f64) -> (f64, f64) {
+    let now = glib::monotonic_time() as f64 / 1e6;
+    let dt = (now - sample.time).max(1e-3);
+    sample.velocity = ((ox - sample.last.0) / dt, (oy - sample.last.1) / dt);
+    sample.last = (ox, oy);
+    sample.time = now;
+    sample.velocity
+}
+
+/// Hand the pan velocity of a finished drag to the camera as inertia. Slow
+/// movements stop where they are instead of drifting on.
+fn start_pan_inertia(state: &mut State, velocity: (f64, f64)) {
+    state.anim.target = state.camera;
+    state.anim.last_tick = None;
+    state.anim.velocity = if velocity.0.hypot(velocity.1) >= 60.0 {
+        velocity
+    } else {
+        (0.0, 0.0)
+    };
 }
 
 /// Take every PDF page the render thread has finished and swap it into the
@@ -3513,6 +3853,7 @@ fn collect_rendered_pages(state: &Rc<RefCell<State>>) -> bool {
         if done.generation != s.pdf_generation {
             // Rendered for a zoom or note that has already been replaced.
             continue;
+        }
         }
         s.pdf_pending.remove(&(done.generation, done.index));
         if let Some(page) = done.page {
@@ -3593,6 +3934,84 @@ fn style_is_dark() -> bool {
 }
 
 impl State {
+    /// Filter quality for a cache repaint: the sharp one when the view is
+    /// settled, a cheaper one while the camera moves or ink is being drawn,
+    /// where the difference cannot be seen and the frame budget is tight.
+    fn repaint_quality(&self) -> cairo::Antialias {
+        if self.anim.is_zooming || !matches!(self.interaction, Interaction::None) {
+            cairo::Antialias::Good
+        } else {
+            cairo::Antialias::Best
+        }
+    }
+
+    /// Surface to repaint the cache into. The spare one is reused whenever it
+    /// is already the right pixel size, so panning swaps two surfaces instead
+    /// of allocating a new frame every time.
+    fn take_cache_surface(&mut self, pw: i32, ph: i32) -> Option<ImageSurface> {
+        match self.cache_spare.take() {
+            Some(spare) if spare.width() == pw && spare.height() == ph => Some(spare),
+            _ => ImageSurface::create(Format::ARgb32, pw, ph).ok(),
+        }
+    }
+
+    /// Render the tool ring into a small texture and hand it to GTK as the
+    /// window cursor, so moving the pointer never repaints the canvas.
+    fn update_cursor_icon(&self, area: &gtk::DrawingArea) {
+        if !gtk::is_initialized() {
+            return;
+        }
+        let tool = self.active_tool();
+        let hand = self.space_down || tool == Tool::Hand;
+        let zoom = self.camera.zoom;
+        let radius = if hand {
+            7.0
+        } else {
+            match tool {
+                Tool::Pen => (self.pen_size * zoom * 0.5).max(2.0),
+                Tool::Highlighter => (self.highlighter_size * zoom * 0.5).max(4.0),
+                Tool::Eraser => self.eraser_size * 0.5,
+                Tool::Shape => (self.pen_size * zoom * 0.5).max(2.0),
+                Tool::Select => 4.0,
+                Tool::Hand => 7.0,
+            }
+        };
+        let size = ((radius + 2.0).ceil() * 2.0).max(4.0) as i32;
+        let Ok(surface) = ImageSurface::create(Format::ARgb32, size, size) else {
+            return;
+        };
+        let Ok(ctx) = Context::new(&surface) else {
+            return;
+        };
+        let center = size as f64 * 0.5;
+        ctx.set_line_width(1.4);
+        ctx.arc(center, center, radius, 0.0, TAU);
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+        let _ = ctx.stroke_preserve();
+        ctx.set_source_rgba(0.0, 0.0, 0.0, 0.32);
+        let _ = ctx.stroke();
+        if !hand && radius > 6.0 {
+            ctx.arc(center, center, 1.1, 0.0, TAU);
+            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.4);
+            let _ = ctx.fill();
+        }
+        let (width, height, stride) = (surface.width(), surface.height(), surface.stride());
+        let Ok(data) = surface.take_data() else {
+            return;
+        };
+        let bytes = glib::Bytes::from(data.as_ref());
+        let texture = gdk::MemoryTexture::new(
+            width,
+            height,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &bytes,
+            stride as usize,
+        );
+        let hotspot = (center.round() as i32).clamp(0, width.max(1) - 1);
+        let cursor = gdk::Cursor::from_texture(&texture, hotspot, hotspot, None);
+        area.set_cursor(Some(&cursor));
+    }
+
     /// Render the scene into `surface`. When `previous` is the frame from the
     /// same zoom and size, a pure camera pan is cheaper: blit it shifted and
     /// redraw only the strips the shift uncovered.
@@ -3605,41 +4024,68 @@ impl State {
         dpr: f64,
         previous: Option<ImageSurface>,
     ) {
+        // The frame that was just on screen becomes the spare buffer.
+        self.cache_spare = self.repaint_cache_from(surface, w, h, dpr, previous);
+    }
+
+    /// Repaint `surface` and hand back the frame it replaced, so the next
+    /// repaint can reuse it.
+    #[allow(unused_must_use)]
+    fn repaint_cache_from(
+        &mut self,
+        surface: &ImageSurface,
+        w: i32,
+        h: i32,
+        dpr: f64,
+        previous: Option<ImageSurface>,
+    ) -> Option<ImageSurface> {
         let Ok(cache_ctx) = Context::new(surface) else {
-            return;
+            return previous;
         };
-        cache_ctx.set_antialias(cairo::Antialias::Best);
+        cache_ctx.set_antialias(self.repaint_quality());
         cache_ctx.scale(dpr, dpr);
 
-        let dx = self.camera.tx - self.cache_camera.tx;
-        let dy = self.camera.ty - self.cache_camera.ty;
+        // Blit on whole device pixels. A fractional blit resamples the frame,
+        // and an animated pan blits one every frame, so the ink would fade a
+        // little with each step and never come back.
+        let dx_px = ((self.camera.tx - self.cache_camera.tx) * dpr).round();
+        let dy_px = ((self.camera.ty - self.cache_camera.ty) * dpr).round();
+        let dx = dx_px / dpr;
+        let dy = dy_px / dpr;
         let same_zoom = (self.camera.zoom - self.cache_camera.zoom).abs() < 1e-9;
         let damage = self.damage.take();
-        self.cache_camera = self.camera;
-
-        let old = previous.filter(|_| same_zoom);
-        let panning = dx != 0.0 || dy != 0.0;
-        if old.is_none() || (!panning && damage.is_none()) {
-            self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, None);
-            return;
-        }
+        let panning = dx_px != 0.0 || dy_px != 0.0;
+        let old = previous.as_ref().filter(|_| same_zoom);
         let Some(old) = old else {
+            // Nothing to shift: the frame is rendered where the camera is.
+            self.cache_camera = self.camera;
             self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, None);
-            return;
+            return previous;
         };
 
+        // The frame this paint produces is the previous one shifted by the
+        // whole-pixel part of the move, so it stands for that camera. The
+        // sub-pixel remainder is carried in `cache_camera` and picked up by a
+        // later frame, which keeps the error under half a pixel for good.
+        let shifted = Camera {
+            tx: self.cache_camera.tx + dx,
+            ty: self.cache_camera.ty + dy,
+            zoom: self.camera.zoom,
+        };
+        self.cache_camera = shifted;
+
         if !panning {
-            // Ink changed but the camera did not: repaint just the damaged
-            // area over the previous frame.
-            let _ = cache_ctx.set_source_surface(&old, 0.0, 0.0);
+            // The camera moved less than a device pixel, or only the ink
+            // changed: copy the previous frame over and repaint what is damaged.
+            let _ = cache_ctx.set_source_surface(old, 0.0, 0.0);
             let _ = cache_ctx.paint();
             if let Some(region) = damage {
                 self.repaint_region(&cache_ctx, w, h, dpr, region);
             }
-            return;
+            return previous;
         }
 
-        let _ = cache_ctx.set_source_surface(&old, dx, dy);
+        let _ = cache_ctx.set_source_surface(old, dx, dy);
         let _ = cache_ctx.paint();
 
         let pw = w as f64;
@@ -3697,6 +4143,7 @@ impl State {
             self.draw_scene_culled(&cache_ctx, w as f64, h as f64, dpr, Some(cull));
             cache_ctx.restore();
         }
+        previous
     }
 
     /// Repaint `region` (world coordinates) over whatever `ctx`'s surface
@@ -4194,14 +4641,53 @@ impl State {
         if self.note.is_none() {
             return;
         }
-        let live = match &self.interaction {
-            Interaction::Stroke { page, stroke } => Some((*page, LiveItem::Stroke(stroke.clone()))),
-            Interaction::Shape {
-                page,
-                start,
-                current,
-            } => {
-                let stroke = Stroke {
+        // The in-progress stroke is borrowed, never cloned: a fast stroke holds
+        // thousands of points and copying them on every motion event is what
+        // made the pen lag. The eraser preview only needs its few stroke
+        // indices, so that one is copied.
+        let live_page = match &self.interaction {
+            Interaction::Stroke { page, .. }
+            | Interaction::Shape { page, .. }
+            | Interaction::Erase { page, .. } => Some(*page),
+            _ => None,
+        };
+        let erase_hit = match &self.interaction {
+            Interaction::Erase { hit, .. } => Some(hit.clone()),
+            _ => None,
+        };
+        // Live stroke / eraser feedback in world space.
+        let (tx, ty, zoom) = (self.camera.tx, self.camera.ty, self.camera.zoom);
+        ctx.save();
+        ctx.translate(tx, ty);
+        ctx.scale(zoom, zoom);
+        if let Some(page) = live_page {
+            let infinite = self
+                .note
+                .as_ref()
+                .map(|n| n.kind == NoteKind::Infinite)
+                .unwrap_or(false);
+            let clip = if infinite {
+                None
+            } else {
+                self.layout.get(page).copied()
+            };
+            if let Some(rect) = clip {
+                ctx.save();
+                rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, 7.0);
+                ctx.clip();
+                ctx.new_path();
+            }
+            if let Interaction::Stroke { stroke, .. } = &self.interaction {
+                draw_live_stroke(
+                    ctx,
+                    &self.scratch_ctx,
+                    stroke,
+                    zoom,
+                    &mut self.live_points.borrow_mut(),
+                    infinite && style_is_dark(),
+                );
+            } else if let Interaction::Shape { start, current, .. } = &self.interaction {
+                let preview = Stroke {
                     id: 0,
                     tool: StrokeTool::Pen,
                     color: self.color.clone(),
@@ -4221,73 +4707,16 @@ impl State {
                     shape: Some(self.shape_kind),
                     filled: self.shape_filled,
                 };
-                Some((*page, LiveItem::Stroke(stroke)))
-            }
-            Interaction::Erase { page, hit } => Some((*page, LiveItem::Erase(hit.clone()))),
-            _ => None,
-        };
-        // Live stroke / eraser feedback in world space.
-        let (tx, ty, zoom) = (self.camera.tx, self.camera.ty, self.camera.zoom);
-        ctx.save();
-        ctx.translate(tx, ty);
-        ctx.scale(zoom, zoom);
-        if let Some((page, item)) = live {
-            let infinite = self
-                .note
-                .as_ref()
-                .map(|n| n.kind == NoteKind::Infinite)
-                .unwrap_or(false);
-            let clip = if infinite {
-                None
-            } else {
-                self.layout.get(page).copied()
-            };
-            if let Some(rect) = clip {
-                ctx.save();
-                rounded_rect(ctx, rect.x, rect.y, rect.w, rect.h, 7.0);
-                ctx.clip();
-                ctx.new_path();
-            }
-            match item {
-                LiveItem::Stroke(stroke) => {
-                    self.scratch_ctx.new_path();
-                    build_live_stroke_path(&self.scratch_ctx, &stroke);
-                    if let Ok(path) = self.scratch_ctx.copy_path() {
-                        paint_stroke(ctx, &stroke, &path, 1.0, infinite && style_is_dark());
-                    }
-                }
-                LiveItem::Erase(hit) => {
-                    for index in &hit {
-                        self.ensure_path(page, *index);
-                    }
-                    if let Some(note) = &self.note {
-                        if let Some(page_data) = note.pages.get(page) {
-                            for index in hit {
-                                if let Some(stroke) = page_data.strokes.get(index) {
-                                    if let Some(path) = self.path_cache.get(&stroke.id) {
-                                        ctx.new_path();
-                                        ctx.append_path(&path.path);
-                                        ctx.set_source_rgba(0.58, 0.60, 0.63, 1.0);
-                                        if pressure_varies(stroke) {
-                                            // A pressure stroke caches its filled
-                                            // outline: fill it, then trace the edge
-                                            // so the ink's antialiased fringe does
-                                            // not show through the preview.
-                                            ctx.fill_preserve();
-                                            ctx.set_line_width(1.0 / zoom);
-                                            let _ = ctx.stroke();
-                                        } else {
-                                            ctx.set_line_width((stroke.width + 0.5).max(0.4));
-                                            ctx.set_line_cap(cairo::LineCap::Round);
-                                            ctx.set_line_join(cairo::LineJoin::Round);
-                                            let _ = ctx.stroke();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                draw_live_stroke(
+                    ctx,
+                    &self.scratch_ctx,
+                    &preview,
+                    zoom,
+                    &mut self.live_points.borrow_mut(),
+                    infinite && style_is_dark(),
+                );
+            } else if let Some(hit) = erase_hit {
+                self.draw_erase_preview(ctx, page, &hit, zoom);
             }
             if clip.is_some() {
                 ctx.restore();
@@ -4394,32 +4823,44 @@ impl State {
             }
         }
 
-        // Cursor.
-        if let Some((x, y)) = self.cursor {
-            let tool = self.active_tool();
-            let hand = self.space_down || tool == Tool::Hand;
-            let radius = if hand {
-                7.0
-            } else {
-                match tool {
-                    Tool::Pen => (self.pen_size * zoom * 0.5).max(2.0),
-                    Tool::Highlighter => (self.highlighter_size * zoom * 0.5).max(4.0),
-                    Tool::Eraser => self.eraser_size * 0.5,
-                    Tool::Shape => (self.pen_size * zoom * 0.5).max(2.0),
-                    Tool::Select => 4.0,
-                    Tool::Hand => 7.0,
-                }
+        // The tool ring is the window cursor (`update_cursor_icon`), so it is
+        // not drawn here: a pointer move must not repaint the canvas.
+    }
+
+    /// Grey out the strokes an eraser drag is about to take.
+    #[allow(unused_must_use)]
+    fn draw_erase_preview(&mut self, ctx: &Context, page: usize, hit: &[usize], zoom: f64) {
+        for index in hit {
+            self.ensure_path(page, *index);
+        }
+        let Some(note) = &self.note else {
+            return;
+        };
+        let Some(page_data) = note.pages.get(page) else {
+            return;
+        };
+        for index in hit {
+            let Some(stroke) = page_data.strokes.get(*index) else {
+                continue;
             };
-            ctx.set_line_width(1.4);
-            ctx.arc(x, y, radius, 0.0, TAU);
-            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-            let _ = ctx.stroke_preserve();
-            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.32);
-            let _ = ctx.stroke();
-            if !hand && radius > 6.0 {
-                ctx.arc(x, y, 1.1, 0.0, TAU);
-                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.4);
-                let _ = ctx.fill();
+            let Some(path) = self.path_cache.get(&stroke.id) else {
+                continue;
+            };
+            ctx.new_path();
+            ctx.append_path(&path.path);
+            ctx.set_source_rgba(0.58, 0.60, 0.63, 1.0);
+            if pressure_varies(stroke) {
+                // A pressure stroke caches its filled outline: fill it, then
+                // trace the edge so the ink's antialiased fringe does not show
+                // through the preview.
+                ctx.fill_preserve();
+                ctx.set_line_width(1.0 / zoom);
+                let _ = ctx.stroke();
+            } else {
+                ctx.set_line_width((stroke.width + 0.5).max(0.4));
+                ctx.set_line_cap(cairo::LineCap::Round);
+                ctx.set_line_join(cairo::LineJoin::Round);
+                let _ = ctx.stroke();
             }
         }
     }
@@ -4811,29 +5252,50 @@ fn polygon_contains(polygon: &[(f64, f64)], x: f64, y: f64) -> bool {
     inside
 }
 
+/// Draw the in-progress stroke straight onto `ctx`. The stroke is borrowed, and
+/// `scratch` carries its smoothed points between frames, so a motion event
+/// neither copies the stroke nor allocates.
+fn draw_live_stroke(
+    ctx: &Context,
+    scratch_ctx: &Context,
+    stroke: &Stroke,
+    zoom: f64,
+    scratch: &mut Vec<Point>,
+    dark_canvas: bool,
+) {
+    scratch_ctx.new_path();
+    build_live_stroke_path(scratch_ctx, stroke, zoom, scratch);
+    if let Ok(path) = scratch_ctx.copy_path() {
+        paint_stroke(ctx, stroke, &path, 1.0, dark_canvas);
+    }
+}
+
 /// Cheap path for the in-progress stroke: one cubic per input point instead of
 /// resampling the whole line at sub-pixel intervals on every motion event.
 /// The committed stroke is rebuilt at full quality when the pen is lifted.
-fn build_live_stroke_path(ctx: &Context, stroke: &Stroke) {
+fn build_live_stroke_path(ctx: &Context, stroke: &Stroke, zoom: f64, scratch: &mut Vec<Point>) {
     if let Some(kind) = stroke.shape {
         append_shape_path(ctx, kind, &stroke.points);
         return;
     }
-    let points = smooth_points(&stroke.points);
-    if points.is_empty() {
+    smooth_points_into(&stroke.points, scratch);
+    if scratch.is_empty() {
         return;
     }
     if pressure_varies(stroke) {
-        append_pressure_outline(ctx, &points, stroke.width);
+        // Coarser outline than a committed stroke: while the pen is down the
+        // curve only has to look right, and the final quality arrives on lift.
+        let spacing = (LIVE_OUTLINE_SPACING / zoom).max(OUTLINE_SPACING);
+        append_pressure_outline_with_spacing(ctx, scratch, stroke.width, spacing);
         return;
     }
-    if points.len() == 1 {
-        let (x, y) = (points[0].x, points[0].y);
+    if scratch.len() == 1 {
+        let (x, y) = (scratch[0].x, scratch[0].y);
         ctx.move_to(x, y);
         ctx.line_to(x + 0.01, y);
         return;
     }
-    append_centripetal_spline(ctx, &points);
+    append_centripetal_spline(ctx, scratch);
 }
 
 pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
@@ -4865,9 +5327,15 @@ pub(crate) fn build_stroke_path(ctx: &Context, stroke: &Stroke) {
 /// segments of the resulting path are winding-filled as one shape, so the
 /// overlaps between the body, the caps and the sharp joins leave no seams.
 fn append_pressure_outline(ctx: &Context, points: &[Point], base: f64) {
+    append_pressure_outline_with_spacing(ctx, points, base, OUTLINE_SPACING);
+}
+
+/// The same outline, sampled at `spacing` world units: the live stroke trades
+/// some smoothness for speed, the committed one is drawn at full quality.
+fn append_pressure_outline_with_spacing(ctx: &Context, points: &[Point], base: f64, spacing: f64) {
     // Outline the same smooth curve a fixed-width stroke is drawn with, rather
     // than the raw samples: a fast curve would otherwise come out faceted.
-    let points = resample_spline(points, OUTLINE_SPACING);
+    let points = resample_spline(points, spacing);
     let points = points.as_slice();
     // Repeated samples carry no direction, and a zero-length segment would make
     // the offset normal undefined.
@@ -5073,8 +5541,20 @@ fn centripetal_controls(p0: Point, p1: Point, p2: Point, p3: Point) -> ((f64, f6
 /// produce fewer points per distance, so a light moving average removes the
 /// angular kinks that would otherwise survive the spline.
 fn smooth_points(points: &[Point]) -> Vec<Point> {
+    let mut out = Vec::new();
+    smooth_points_into(points, &mut out);
+    out
+}
+
+/// `smooth_points` into a buffer that is reused between frames, so drawing the
+/// live stroke does not allocate a fresh `Vec` on every motion event. The three
+/// tap average is done in place: each step keeps the untouched previous sample
+/// before overwriting it.
+fn smooth_points_into(points: &[Point], out: &mut Vec<Point>) {
+    out.clear();
+    out.extend_from_slice(points);
     if points.len() <= 2 {
-        return points.to_vec();
+        return;
     }
 
     let mut spacing = 0.0;
@@ -5086,15 +5566,17 @@ fn smooth_points(points: &[Point]) -> Vec<Point> {
     spacing /= (points.len() - 1) as f64;
     let passes = if spacing > 6.0 { 2 } else { 1 };
 
-    let mut out = points.to_vec();
     for _ in 0..passes {
-        let src = out.clone();
-        for i in 1..src.len() - 1 {
-            out[i].x = src[i - 1].x * 0.25 + src[i].x * 0.5 + src[i + 1].x * 0.25;
-            out[i].y = src[i - 1].y * 0.25 + src[i].y * 0.5 + src[i + 1].y * 0.25;
+        let mut previous = out[0];
+        let mut current = out[1];
+        for i in 1..out.len() - 1 {
+            let next = out[i + 1];
+            out[i].x = previous.x * 0.25 + current.x * 0.5 + next.x * 0.25;
+            out[i].y = previous.y * 0.25 + current.y * 0.5 + next.y * 0.25;
+            previous = current;
+            current = next;
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -5546,6 +6028,120 @@ mod tests {
             differing < a.len() / 200,
             "strip redraw differs from a full render: {differing} of {} bytes",
             a.len()
+        );
+    }
+
+    #[test]
+    fn panning_ping_pongs_between_two_cache_surfaces() {
+        // A panned frame must hand the frame it replaced back as the spare
+        // buffer, so the next pan reuses that surface instead of allocating.
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "pingpong");
+        note.pages[0].strokes.push(Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 4.0,
+            points: vec![
+                Point {
+                    x: 40.0,
+                    y: 40.0,
+                    p: 0.5,
+                },
+                Point {
+                    x: 260.0,
+                    y: 200.0,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+            filled: false,
+        });
+        state.note = Some(note);
+        state.width = 400;
+        state.height = 300;
+
+        state.cache_dirty = true;
+        let first = render_state(&mut state, 400, 300, None);
+        state.cache = Some(first);
+        state.cache_camera = state.camera;
+        assert!(state.cache_spare.is_none());
+
+        state.camera.tx += 12.0;
+        state.camera.ty -= 7.0;
+        let previous = state.cache.take();
+        state.cache = Some(render_state(&mut state, 400, 300, previous));
+        let spare = state
+            .cache_spare
+            .as_ref()
+            .expect("the replaced frame becomes the spare buffer");
+        assert_eq!((spare.width(), spare.height()), (400, 300));
+
+        // The spare is taken for the next repaint, at no allocation cost.
+        let surface = state
+            .take_cache_surface(400, 300)
+            .expect("the spare surface is reused");
+        assert!(state.cache_spare.is_none());
+        assert_eq!((surface.width(), surface.height()), (400, 300));
+    }
+
+    #[test]
+    fn smoothing_into_a_reused_buffer_matches_the_allocating_version() {
+        let points: Vec<Point> = (0..40)
+            .map(|i| Point {
+                x: 10.0 + (i as f64) * 9.0 + ((i % 3) as f64) * 0.5,
+                y: 20.0 + (((i * i) % 17) as f64) * 1.5,
+                p: 0.5,
+            })
+            .collect();
+        let expected = smooth_points(&points);
+        // Start from a dirty buffer: the smoothed points replace all of it.
+        let mut buffer = vec![
+            Point {
+                x: -1.0,
+                y: -1.0,
+                p: 0.0,
+            };
+            7
+        ];
+        smooth_points_into(&points, &mut buffer);
+        assert_eq!(buffer.len(), expected.len());
+        for (got, want) in buffer.iter().zip(expected.iter()) {
+            assert!((got.x - want.x).abs() < 1e-12 && (got.y - want.y).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_live_stroke_outline_is_coarser_than_the_committed_one() {
+        // While the pen is down the outline is sampled in screen space, so it
+        // costs less per motion event; the committed stroke is rebuilt fine.
+        let stroke = Stroke {
+            id: 1,
+            tool: StrokeTool::Pen,
+            color: "#000000".into(),
+            width: 8.0,
+            points: (0..60)
+                .map(|i| Point {
+                    x: 20.0 + (i as f64) * 6.0,
+                    y: 100.0 + ((i as f64) * 0.7).sin() * 30.0,
+                    p: 0.3 + ((i % 5) as f64) * 0.15,
+                })
+                .collect(),
+            shape: None,
+            filled: false,
+        };
+        let surface = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
+        let ctx = Context::new(&surface).unwrap();
+        let mut scratch = Vec::new();
+        build_live_stroke_path(&ctx, &stroke, 1.0, &mut scratch);
+        let live = ctx.copy_path().expect("live path").iter().count();
+        ctx.new_path();
+        build_stroke_path(&ctx, &stroke);
+        let committed = ctx.copy_path().expect("committed path").iter().count();
+        assert!(live > 0, "the live stroke draws nothing");
+        assert!(
+            live < committed,
+            "live outline ({live}) should be coarser than the committed one ({committed})"
         );
     }
 
