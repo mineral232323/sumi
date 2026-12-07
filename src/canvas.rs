@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use crate::model::{
     StrokeTool, A4_RATIO, INFINITE_GRID, PAGE_WIDTH,
 };
 use crate::pdf::{self, PdfDoc};
+use crate::spatial::{SpatialIndex, StrokeMeta};
 
 /// How far stylus pressure may widen or narrow a pen stroke, as a fraction of
 /// the chosen size. Pressure 0.5 — what a mouse or touch screen reports — keeps
@@ -122,6 +123,30 @@ fn stroke_max_half_width(stroke: &Stroke) -> f64 {
 pub(crate) fn input_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("SUMI_DEBUG_INPUT").is_some())
+}
+
+/// Whether `SUMI_DEBUG_PERF=1` asked for frame and operation timings.
+fn perf_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SUMI_DEBUG_PERF").is_some())
+}
+
+/// Start timing one operation, or `None` when `SUMI_DEBUG_PERF` is unset. One
+/// cached boolean, so the instrumentation costs a branch when it is off.
+fn perf_start() -> Option<std::time::Instant> {
+    perf_debug_enabled().then(std::time::Instant::now)
+}
+
+/// Report one measured operation on stderr when `SUMI_DEBUG_PERF=1` is set.
+fn perf_log(label: &str, started: Option<std::time::Instant>, detail: impl FnOnce() -> String) {
+    let Some(started) = started else {
+        return;
+    };
+    eprintln!(
+        "[sumi perf] {label}: {:.3}ms {}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        detail()
+    );
 }
 
 pub(crate) fn device_looks_like_stylus(device: &gdk::Device) -> bool {
@@ -306,12 +331,151 @@ enum Interaction {
     },
 }
 
-/// A built cairo path plus the world-space bounds it covers, so a redraw can
-/// skip strokes that are entirely outside the viewport without touching their
-/// points.
+/// A built cairo path for one stroke. Its world-space bounds live in the
+/// spatial index ([`StrokeMeta::bounds`]), so the path cache never has to keep
+/// a second copy in step.
 struct CachedPath {
     path: Path,
-    bounds: Option<Rect>,
+}
+
+/// One page's stroke positions by id, plus the widest half-width on the page.
+///
+/// The grid returns stroke ids; this map turns them back into positions in
+/// `page.strokes` so a culled repaint still paints in exact z-order. The
+/// widest half-width lets a cursor query widen its cells by just enough that a
+/// wide highlighter whose centre is outside the eraser disc is still found.
+#[derive(Default)]
+struct PageOrder {
+    positions: HashMap<u64, usize>,
+    max_half_width: f64,
+}
+
+impl PageOrder {
+    fn from_page(page: &Page) -> Self {
+        let mut order = Self {
+            positions: HashMap::with_capacity(page.strokes.len()),
+            max_half_width: 0.0,
+        };
+        for (position, stroke) in page.strokes.iter().enumerate() {
+            order.positions.insert(stroke.id, position);
+            order.max_half_width = order.max_half_width.max(stroke_max_half_width(stroke));
+        }
+        order
+    }
+}
+
+/// Buffers every spatial query reuses, so hit testing a frame or an eraser
+/// motion does not allocate.
+#[derive(Default)]
+struct SpatialScratch {
+    seen: HashSet<u64>,
+    ids: Vec<u64>,
+}
+
+/// One spatial query against one page. `seen`/`ids` come from the state's
+/// scratch buffer, and `page_order` resolves candidates back to stroke
+/// positions. Bundled so the pointer handlers can build one while other fields
+/// of `State` are borrowed.
+struct PageQuery<'a> {
+    index: &'a SpatialIndex,
+    order: Option<&'a PageOrder>,
+    scratch: RefMut<'a, SpatialScratch>,
+    page: usize,
+}
+
+impl PageQuery<'_> {
+    /// Candidate positions whose cached bounds cross `rect`, in drawing order.
+    /// The grid answers at cell granularity, so one more bounds test trims the
+    /// strokes that merely share a cell with the viewport.
+    fn in_rect(&mut self, rect: Rect) -> Vec<usize> {
+        let scratch = &mut *self.scratch;
+        self.index
+            .query_page_rect(self.page, rect, &mut scratch.seen, &mut scratch.ids);
+        let Some(order) = self.order else {
+            return Vec::new();
+        };
+        let mut positions = Vec::with_capacity(scratch.ids.len());
+        for id in scratch.ids.iter() {
+            let Some(position) = order.positions.get(id).copied() else {
+                continue;
+            };
+            let visible = match self.index.get_meta(*id).and_then(|meta| meta.bounds) {
+                Some(bounds) => bounds.intersects(rect.x, rect.y, rect.w, rect.h),
+                None => false,
+            };
+            if visible {
+                positions.push(position);
+            }
+        }
+        positions.sort_unstable();
+        positions
+    }
+
+    /// Candidate positions within `radius` of a point, in ascending z-order.
+    fn near_point(&mut self, x: f64, y: f64, radius: f64) -> Vec<usize> {
+        let scratch = &mut *self.scratch;
+        self.index
+            .query_page_point(self.page, x, y, radius, &mut scratch.seen, &mut scratch.ids);
+        let Some(order) = self.order else {
+            return Vec::new();
+        };
+        let mut positions: Vec<usize> = scratch
+            .ids
+            .iter()
+            .filter_map(|id| order.positions.get(id).copied())
+            .collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// Widest half-width on the page, so a point query can reach strokes whose
+    /// centre lies outside the cursor radius.
+    fn max_half_width(&self) -> f64 {
+        self.order.map(|order| order.max_half_width).unwrap_or(0.0)
+    }
+
+    /// Strokes under the eraser, tested against their cached bounds first.
+    fn erase_hits(
+        &mut self,
+        strokes: &[Stroke],
+        at: (f64, f64),
+        radius: f64,
+        marker_only: bool,
+    ) -> Vec<usize> {
+        let mut hits = Vec::new();
+        for position in self.near_point(at.0, at.1, radius + self.max_half_width()) {
+            let Some(stroke) = strokes.get(position) else {
+                continue;
+            };
+            if marker_only && stroke.tool != StrokeTool::Highlighter {
+                continue;
+            }
+            let bounds = self.index.get_meta(stroke.id).and_then(|meta| meta.bounds);
+            if stroke_hit_with_bounds(stroke, bounds, at.0, at.1, radius + stroke.width * 0.5) {
+                hits.push(position);
+            }
+        }
+        hits
+    }
+
+    /// Topmost stroke under the cursor.
+    fn stroke_at(&mut self, strokes: &[Stroke], x: f64, y: f64, threshold: f64) -> Option<usize> {
+        for position in self
+            .near_point(x, y, threshold + self.max_half_width())
+            .into_iter()
+            .rev()
+        {
+            let Some(stroke) = strokes.get(position) else {
+                continue;
+            };
+            let bounds = self.index.get_meta(stroke.id).and_then(|meta| meta.bounds);
+            if stroke_hit_with_bounds(stroke, bounds, x, y, threshold + stroke.width * 0.5) {
+                return Some(position);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -464,11 +628,15 @@ struct State {
     /// Pages whose ink changed since the last successful save.
     changed: Changed,
     path_cache: HashMap<u64, CachedPath>,
-    /// World-space bounds per stroke id, rebuilt when the ink changes. Keeps
-    /// eraser/selection hit testing from re-walking every point each move.
-    bounds_cache: RefCell<HashMap<u64, Option<Rect>>>,
-    /// Set when strokes have moved or been added, so `bounds_cache` is stale.
-    bounds_dirty: Cell<bool>,
+    /// Per-stroke metadata and a per-page spatial grid, updated incrementally
+    /// as strokes are drawn, erased and moved. Answers "which strokes can this
+    /// viewport / this eraser reach" without walking the page's 9,361 strokes.
+    spatial: SpatialIndex,
+    /// Stroke id -> position in each page's `strokes` vector, so the grid's
+    /// candidates are drawn back in exact z-order.
+    page_order: Vec<PageOrder>,
+    /// Buffers reused by every spatial query.
+    spatial_scratch: RefCell<SpatialScratch>,
     _scratch_surface: ImageSurface,
     scratch_ctx: Context,
 
@@ -532,8 +700,9 @@ impl State {
             damage: None,
             changed: Changed::All,
             path_cache: HashMap::new(),
-            bounds_cache: RefCell::new(HashMap::new()),
-            bounds_dirty: Cell::new(true),
+            spatial: SpatialIndex::new(),
+            page_order: Vec::new(),
+            spatial_scratch: RefCell::new(SpatialScratch::default()),
             _scratch_surface: scratch_surface,
             scratch_ctx,
             pdf_pages: HashMap::new(),
@@ -674,9 +843,163 @@ impl State {
 
     fn invalidate_ink(&mut self) {
         self.path_cache.clear();
-        self.bounds_dirty.set(true);
         self.damage = None;
         self.cache_dirty = true;
+    }
+
+    /// Rebuild the spatial index and the per-page stroke order from the note.
+    /// Only a load or a page operation needs this; every stroke edit updates
+    /// the index in place.
+    fn rebuild_spatial(&mut self) {
+        let pages = self
+            .note
+            .as_ref()
+            .map(|note| note.pages.as_slice())
+            .unwrap_or(&[]);
+        self.spatial.rebuild_all(pages);
+        self.page_order.clear();
+        self.page_order
+            .extend(pages.iter().map(PageOrder::from_page));
+    }
+
+    /// Make sure the index still describes the note. The cost is one sum over
+    /// the pages, so the draw paths can call it on every frame; a mismatch
+    /// means the note was replaced or resized behind the index's back.
+    fn sync_spatial(&mut self) {
+        let (strokes, pages) = match &self.note {
+            Some(note) => (
+                note.pages
+                    .iter()
+                    .map(|page| page.strokes.len())
+                    .sum::<usize>(),
+                note.pages.len(),
+            ),
+            None => (0, 0),
+        };
+        if strokes != self.spatial.len() || pages != self.page_order.len() {
+            self.rebuild_spatial();
+        }
+    }
+
+    /// Register a stroke that was just inserted at `at` on `page`.
+    fn note_stroke_inserted(&mut self, page: usize, at: usize, stroke: &Stroke) {
+        self.spatial.add_stroke(page, stroke);
+        if self.page_order.len() <= page {
+            self.page_order.resize_with(page + 1, PageOrder::default);
+        }
+        let order = &mut self.page_order[page];
+        let at = at.min(order.positions.len());
+        for position in order.positions.values_mut() {
+            if *position >= at {
+                *position += 1;
+            }
+        }
+        order.positions.insert(stroke.id, at);
+        order.max_half_width = order.max_half_width.max(stroke_max_half_width(stroke));
+    }
+
+    /// Forget a stroke that was just removed from `page`, along with its built
+    /// path. Removing several strokes needs no special order: each removal
+    /// shifts only the positions that sat behind it.
+    fn note_stroke_removed(&mut self, page: usize, id: u64) {
+        self.spatial.remove_stroke(page, id);
+        self.path_cache.remove(&id);
+        let Some(order) = self.page_order.get_mut(page) else {
+            return;
+        };
+        let Some(removed) = order.positions.remove(&id) else {
+            return;
+        };
+        for position in order.positions.values_mut() {
+            if *position > removed {
+                *position -= 1;
+            }
+        }
+    }
+
+    /// Shift strokes the way a drag or a move action moved them.
+    fn note_strokes_moved(&mut self, page: usize, ids: &[u64], dx: f64, dy: f64) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for id in ids {
+            self.spatial.move_stroke(page, *id, dx, dy);
+            self.path_cache.remove(id);
+        }
+    }
+
+    /// Mirror one undone or redone action onto the index, so undo and redo cost
+    /// the strokes they touched instead of rebuilding the whole note.
+    fn sync_spatial_action(&mut self, action: &Action, forward: bool) {
+        match action {
+            Action::AddStroke {
+                page,
+                index,
+                stroke,
+            } => {
+                if forward {
+                    self.note_stroke_inserted(*page, *index, stroke);
+                } else {
+                    self.note_stroke_removed(*page, stroke.id);
+                }
+            }
+            Action::AddStrokes { page, items } => {
+                if forward {
+                    for (index, stroke) in items {
+                        self.note_stroke_inserted(*page, *index, stroke);
+                    }
+                } else {
+                    for (_, stroke) in items {
+                        self.note_stroke_removed(*page, stroke.id);
+                    }
+                }
+            }
+            Action::Erase { page, items } => {
+                if forward {
+                    for (_, stroke) in items {
+                        self.note_stroke_removed(*page, stroke.id);
+                    }
+                } else {
+                    for (index, stroke) in items {
+                        self.note_stroke_inserted(*page, *index, stroke);
+                    }
+                }
+            }
+            Action::MoveStrokes { page, ids, dx, dy } => {
+                let (dx, dy) = if forward { (*dx, *dy) } else { (-*dx, -*dy) };
+                self.note_strokes_moved(*page, ids, dx, dy);
+            }
+            Action::RecolorStrokes {
+                color, previous, ..
+            } => {
+                for (id, old) in previous {
+                    let ink = if forward {
+                        color.as_str()
+                    } else {
+                        old.as_str()
+                    };
+                    self.spatial.recolor_stroke(*id, ink);
+                }
+            }
+            // Page operations shift whole sheets, so the world positions of
+            // every stroke on them change.
+            Action::AddPage { .. }
+            | Action::PageInsert { .. }
+            | Action::PageRemove { .. }
+            | Action::PageMove { .. }
+            | Action::PagePaper { .. } => self.rebuild_spatial(),
+        }
+    }
+
+    /// A query over one page, borrowing the grid and the shared scratch
+    /// buffer.
+    fn page_query(&self, page: usize) -> PageQuery<'_> {
+        PageQuery {
+            index: &self.spatial,
+            order: self.page_order.get(page),
+            scratch: self.spatial_scratch.borrow_mut(),
+            page,
+        }
     }
 
     /// Mark a world-space region as changed, so the next draw can repaint only
@@ -797,7 +1120,9 @@ impl State {
             return false;
         }
         note.touch();
-        self.bounds_dirty.set(true);
+        for (id, _) in &previous {
+            self.spatial.recolor_stroke(*id, color);
+        }
         let action = Action::RecolorStrokes {
             page,
             color: color.to_string(),
@@ -849,20 +1174,33 @@ impl State {
         }
     }
 
+    /// Positions of the selected strokes on `page`, in drawing order. The
+    /// selection is small, so the per-page stroke order answers this without
+    /// walking the page.
     fn selection_indices(&self, page: usize) -> Vec<usize> {
-        let Some(note) = &self.note else {
+        let Some(page_data) = self.note.as_ref().and_then(|note| note.pages.get(page)) else {
             return Vec::new();
         };
-        let Some(page_data) = note.pages.get(page) else {
+        let Some(order) = self.page_order.get(page) else {
             return Vec::new();
         };
-        page_data
-            .strokes
+        let mut positions: Vec<usize> = self
+            .selection
             .iter()
-            .enumerate()
-            .filter(|(_, stroke)| self.selection.contains(&stroke.id))
-            .map(|(index, _)| index)
-            .collect()
+            .filter_map(|id| order.positions.get(id).copied())
+            .filter(|position| *position < page_data.strokes.len())
+            .collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    /// Whether a stroke has to be drawn as a pressure-widened outline, taken
+    /// from the cached metadata when the index knows the stroke.
+    fn stroke_has_pressure(&self, stroke: &Stroke) -> bool {
+        match self.spatial.get_meta(stroke.id) {
+            Some(meta) => meta.has_pressure,
+            None => pressure_varies(stroke),
+        }
     }
 
     fn selection_origin(&self, page: usize) -> (f64, f64) {
@@ -1605,8 +1943,7 @@ impl Canvas {
             s.stylus_tool = None;
             s.stylus_buttons.clear();
             s.path_cache.clear();
-            s.bounds_cache.borrow_mut().clear();
-            s.bounds_dirty.set(true);
+            s.rebuild_spatial();
             s.damage = None;
             s.pdf_pages.clear();
             s.pdf_scale = 0.0;
@@ -1748,6 +2085,7 @@ impl Canvas {
             s.redo.clear();
             s.mark_all_changed();
             s.invalidate_ink();
+            s.rebuild_spatial();
             s.go_to_page(at);
             at
         };
@@ -1792,6 +2130,7 @@ impl Canvas {
             s.redo.clear();
             s.mark_all_changed();
             s.invalidate_ink();
+            s.rebuild_spatial();
             s.go_to_page(at);
             at
         };
@@ -1824,6 +2163,7 @@ impl Canvas {
             s.redo.clear();
             s.mark_all_changed();
             s.invalidate_ink();
+            s.rebuild_spatial();
             let next = current.min(s.layout.len().saturating_sub(1));
             s.go_to_page(next);
         };
@@ -1857,6 +2197,7 @@ impl Canvas {
             s.redo.clear();
             s.mark_all_changed();
             s.invalidate_ink();
+            s.rebuild_spatial();
             s.go_to_page(to);
             true
         };
@@ -1898,6 +2239,7 @@ impl Canvas {
             s.redo.clear();
             s.mark_all_changed();
             s.invalidate_ink();
+            s.rebuild_spatial();
             true
         };
         self.area.queue_draw();
@@ -1933,7 +2275,7 @@ impl Canvas {
             };
             let ok = s.apply_action(&action, false);
             if ok {
-                s.bounds_dirty.set(true);
+                s.sync_spatial_action(&action, false);
                 s.damage_action(&action);
                 s.mark_action_changed(&action);
                 s.redo.push(action);
@@ -1962,7 +2304,7 @@ impl Canvas {
             };
             let ok = s.apply_action(&action, true);
             if ok {
-                s.bounds_dirty.set(true);
+                s.sync_spatial_action(&action, true);
                 s.damage_action(&action);
                 s.mark_action_changed(&action);
                 s.push_undo(action);
@@ -2140,6 +2482,9 @@ impl Canvas {
             }
             note.touch();
             s.mark_page_changed(page);
+            for (index, stroke) in &items {
+                s.note_stroke_inserted(page, *index, stroke);
+            }
             s.push_undo(Action::AddStrokes { page, items });
             s.redo.clear();
             s.selection = ids;
@@ -2180,6 +2525,9 @@ impl Canvas {
             page_data.strokes.retain(|stroke| !ids.contains(&stroke.id));
             note.touch();
             s.mark_page_changed(page);
+            for (_, stroke) in &items {
+                s.note_stroke_removed(page, stroke.id);
+            }
             s.push_undo(Action::Erase { page, items });
             s.redo.clear();
             s.clear_selection();
@@ -2753,6 +3101,7 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
     if s.note.is_none() || !matches!(&s.interaction, Interaction::None) {
         return;
     }
+    s.sync_spatial();
     let tool = s.active_tool();
     if s.space_down || tool == Tool::Hand {
         s.interaction = Interaction::Pan {
@@ -2899,6 +3248,7 @@ fn pointer_down(s: &mut State, x: f64, y: f64, pressure: f64, additive: bool) {
 
 fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
     let (wx, wy) = s.screen_to_world(x, y);
+    s.sync_spatial();
     match &mut s.interaction {
         Interaction::Stroke { page, stroke } => {
             let Some(note) = &s.note else {
@@ -2925,18 +3275,24 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
         Interaction::Erase { page, hit } => {
             let radius = s.eraser_size / 2.0 / s.camera.zoom;
             let page = *page;
-            let new_hits = erase_hits_cached(
-                s.note.as_ref(),
-                &s.bounds_cache,
-                &s.bounds_dirty,
-                page,
-                (wx, wy),
-                radius,
-                s.eraser_marker_only,
-            );
-            for index in new_hits {
-                if !hit.contains(&index) {
-                    hit.push(index);
+            // Only the few cells under the eraser are inspected: the grid
+            // already discarded the rest of the page.
+            let strokes = s
+                .note
+                .as_ref()
+                .and_then(|note| note.pages.get(page))
+                .map(|page_data| page_data.strokes.as_slice());
+            if let Some(strokes) = strokes {
+                let mut query = PageQuery {
+                    index: &s.spatial,
+                    order: s.page_order.get(page),
+                    scratch: s.spatial_scratch.borrow_mut(),
+                    page,
+                };
+                for index in query.erase_hits(strokes, (wx, wy), radius, s.eraser_marker_only) {
+                    if !hit.contains(&index) {
+                        hit.push(index);
+                    }
                 }
             }
         }
@@ -2995,6 +3351,10 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     (dx, dy) = clamp_translation(bounds, rect, dx, dy);
                 }
             }
+            // The strokes are placed at the absolute offset from where the
+            // drag started, so the index only has to move by the step since
+            // the previous motion event.
+            let (step_x, step_y) = (dx - delta.0, dy - delta.1);
             *delta = (dx, dy);
             let zoom = s.camera.zoom;
             if let Some(note) = &mut s.note {
@@ -3029,12 +3389,12 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                     // the page cached.
                     for stroke in &moved {
                         s.path_cache.remove(&stroke.id);
+                        s.spatial.move_stroke(page_index, stroke.id, step_x, step_y);
                     }
                     for rect in damage {
                         s.damage_world(rect);
                     }
                     s.mark_page_changed(page_index);
-                    s.bounds_dirty.set(true);
                 }
             } else {
                 s.cache_dirty = true;
@@ -3073,13 +3433,13 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             note.touch();
             let added = stroke.clone();
             s.mark_page_changed(page);
+            s.note_stroke_inserted(page, index, &added);
             s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
             });
             s.redo.clear();
-            s.bounds_dirty.set(true);
             s.damage_stroke(&added);
             true
         }
@@ -3131,7 +3491,9 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     });
                 }
             }
-            s.bounds_dirty.set(true);
+            for (_, stroke) in &items {
+                s.note_stroke_removed(page, stroke.id);
+            }
             s.mark_page_changed(page);
             s.push_undo(Action::Erase { page, items });
             s.redo.clear();
@@ -3184,13 +3546,13 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             note.touch();
             let added = stroke.clone();
             s.mark_page_changed(page);
+            s.note_stroke_inserted(page, index, &added);
             s.push_undo(Action::AddStroke {
                 page,
                 index,
                 stroke,
             });
             s.redo.clear();
-            s.bounds_dirty.set(true);
             s.damage_stroke(&added);
             true
         }
@@ -3204,6 +3566,9 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
             let threshold = 3.0 / s.camera.zoom;
             let rect = lasso_bounds(&path);
             if rect.w >= threshold || rect.h >= threshold {
+                // Only the strokes whose cells the lasso box covers are
+                // considered, then each candidate is lasso tested exactly.
+                let candidates = s.page_query(page).in_rect(rect);
                 let ids: Vec<u64> = {
                     let Some(note) = &s.note else {
                         return false;
@@ -3211,9 +3576,9 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
                     let Some(page_data) = note.pages.get(page) else {
                         return false;
                     };
-                    page_data
-                        .strokes
+                    candidates
                         .iter()
+                        .filter_map(|position| page_data.strokes.get(*position))
                         .filter(|stroke| lasso_hits(stroke, &path))
                         .map(|stroke| stroke.id)
                         .collect()
@@ -3265,70 +3630,6 @@ fn pointer_up(s: &mut State, x: f64, y: f64, _pressure: f64) -> bool {
         }
         Interaction::Pinch { .. } | Interaction::None => false,
     }
-}
-
-/// Cached-bounds variant used while erasing. Split out of `State` so the
-/// pointer handlers can call it while `interaction` is mutably borrowed.
-fn erase_hits_cached(
-    note: Option<&Note>,
-    cache: &RefCell<HashMap<u64, Option<Rect>>>,
-    dirty: &Cell<bool>,
-    page: usize,
-    at: (f64, f64),
-    radius: f64,
-    marker_only: bool,
-) -> Vec<usize> {
-    let Some(strokes) = note.and_then(|n| n.pages.get(page)) else {
-        return Vec::new();
-    };
-    if dirty.get() {
-        cache.borrow_mut().clear();
-        dirty.set(false);
-    }
-    let mut hits = Vec::new();
-    for (index, stroke) in strokes.strokes.iter().enumerate() {
-        if marker_only && stroke.tool != StrokeTool::Highlighter {
-            continue;
-        }
-        let bounds = bounds_cached(cache, stroke);
-        if stroke_hit_with_bounds(stroke, bounds, at.0, at.1, radius + stroke.width * 0.5) {
-            hits.push(index);
-        }
-    }
-    hits
-}
-
-fn stroke_at_cached(
-    note: Option<&Note>,
-    cache: &RefCell<HashMap<u64, Option<Rect>>>,
-    dirty: &Cell<bool>,
-    page: usize,
-    x: f64,
-    y: f64,
-    zoom: f64,
-) -> Option<usize> {
-    let page_data = note?.pages.get(page)?;
-    if dirty.get() {
-        cache.borrow_mut().clear();
-        dirty.set(false);
-    }
-    let threshold = 7.0 / zoom;
-    for (index, stroke) in page_data.strokes.iter().enumerate().rev() {
-        let bounds = bounds_cached(cache, stroke);
-        if stroke_hit_with_bounds(stroke, bounds, x, y, threshold + stroke.width * 0.5) {
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn bounds_cached(cache: &RefCell<HashMap<u64, Option<Rect>>>, stroke: &Stroke) -> Option<Rect> {
-    if let Some(bounds) = cache.borrow().get(&stroke.id) {
-        return *bounds;
-    }
-    let bounds = stroke_bounds(stroke);
-    cache.borrow_mut().insert(stroke.id, bounds);
-    bounds
 }
 
 fn stroke_hit(stroke: &Stroke, x: f64, y: f64, threshold: f64) -> bool {
@@ -3592,6 +3893,7 @@ fn clamp_translation(bounds: Rect, target: Rect, dx: f64, dy: f64) -> (f64, f64)
 
 #[allow(unused_must_use)]
 fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i32, h: i32) {
+    let started = perf_start();
     let mut pending_view = false;
     {
         let mut s = state.borrow_mut();
@@ -3695,6 +3997,14 @@ fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i
     if pending_view {
         emit_view(state);
     }
+    perf_log("frame", started, || {
+        let s = state.borrow();
+        format!(
+            "{w}x{h} zoom {:.2} {}",
+            s.camera.zoom,
+            if s.cache_dirty { "rebuilt" } else { "blitted" }
+        )
+    });
 }
 
 /// Mark the view as zooming and restart the one-shot timer that rebuilds the
@@ -4041,6 +4351,7 @@ impl State {
         let Ok(cache_ctx) = Context::new(surface) else {
             return previous;
         };
+        self.sync_spatial();
         cache_ctx.set_antialias(self.repaint_quality());
         cache_ctx.scale(dpr, dpr);
 
@@ -4149,6 +4460,16 @@ impl State {
     /// already holds, without touching the rest of it.
     #[allow(unused_must_use)]
     fn repaint_region(&mut self, ctx: &Context, w: i32, h: i32, dpr: f64, region: Rect) {
+        let started = perf_start();
+        self.repaint_region_inner(ctx, w, h, dpr, region);
+        perf_log("damaged repaint", started, || {
+            format!("{:.0}x{:.0} world units", region.w, region.h)
+        });
+    }
+
+    #[allow(unused_must_use)]
+    fn repaint_region_inner(&mut self, ctx: &Context, w: i32, h: i32, dpr: f64, region: Rect) {
+        self.sync_spatial();
         let z = self.camera.zoom;
         let sx = region.x * z + self.camera.tx;
         let sy = region.y * z + self.camera.ty;
@@ -4533,79 +4854,65 @@ impl State {
             self.scratch_ctx.new_path();
             build_stroke_path(&self.scratch_ctx, &stroke);
             if let Ok(path) = self.scratch_ctx.copy_path() {
-                e.insert(CachedPath {
-                    path,
-                    bounds: stroke_bounds(&stroke),
-                });
+                e.insert(CachedPath { path });
             }
         }
         self.path_cache.get(&stroke.id)
     }
 
-    /// Strokes under the eraser, tested against cached bounds first.
+    /// Strokes under the eraser. The grid narrows the page to the cells around
+    /// the cursor, so only a handful of strokes are tested.
     fn erase_hits(&self, page: usize, x: f64, y: f64, radius: f64) -> Vec<usize> {
-        erase_hits_cached(
-            self.note.as_ref(),
-            &self.bounds_cache,
-            &self.bounds_dirty,
-            page,
-            (x, y),
-            radius,
-            self.eraser_marker_only,
-        )
+        let started = perf_start();
+        let Some(strokes) = self
+            .note
+            .as_ref()
+            .and_then(|note| note.pages.get(page))
+            .map(|page_data| page_data.strokes.as_slice())
+        else {
+            return Vec::new();
+        };
+        let mut query = self.page_query(page);
+        let hits = query.erase_hits(strokes, (x, y), radius, self.eraser_marker_only);
+        perf_log("eraser hit test", started, || {
+            format!("{} hit(s) of {} strokes", hits.len(), strokes.len())
+        });
+        hits
     }
 
     /// Topmost stroke under the cursor, tested against cached bounds first.
     fn stroke_at(&self, page: usize, x: f64, y: f64, zoom: f64) -> Option<usize> {
-        stroke_at_cached(
-            self.note.as_ref(),
-            &self.bounds_cache,
-            &self.bounds_dirty,
-            page,
-            x,
-            y,
-            zoom,
-        )
+        let strokes = self
+            .note
+            .as_ref()
+            .and_then(|note| note.pages.get(page))
+            .map(|page_data| page_data.strokes.as_slice())?;
+        let mut query = self.page_query(page);
+        query.stroke_at(strokes, x, y, 7.0 / zoom)
     }
 
-    /// Build every path for a page that the viewport can show. Bounds come
-    /// from the id-keyed cache, so this walks points only when the ink changed
-    /// rather than on every frame.
-    fn ensure_page_paths(&mut self, page: usize, view: Option<Rect>) {
-        if self.bounds_dirty.get() {
-            self.bounds_cache.borrow_mut().clear();
-            self.bounds_dirty.set(false);
-        }
-        let visible: Vec<usize> = {
-            let Some(page_data) = self.note.as_ref().and_then(|n| n.pages.get(page)) else {
-                return;
-            };
-            let mut cache = self.bounds_cache.borrow_mut();
-            page_data
-                .strokes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, stroke)| {
-                    let bounds = match cache.get(&stroke.id) {
-                        Some(bounds) => *bounds,
-                        None => {
-                            let bounds = stroke_bounds(stroke);
-                            cache.insert(stroke.id, bounds);
-                            bounds
-                        }
-                    };
-                    let visible = match (view, bounds) {
-                        (Some(rect), Some(b)) => b.intersects(rect.x, rect.y, rect.w, rect.h),
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    };
-                    visible.then_some(index)
-                })
-                .collect()
+    /// Build the path of every stroke the viewport can show, and return their
+    /// positions in drawing order. The grid answers which strokes the view can
+    /// reach, so a frame of the heaviest page touches the few hundred under the
+    /// viewport instead of all 9,361 strokes.
+    fn ensure_page_paths(&mut self, page: usize, view: Option<Rect>) -> Vec<usize> {
+        self.sync_spatial();
+        let Some(stroke_count) = self
+            .note
+            .as_ref()
+            .and_then(|note| note.pages.get(page))
+            .map(|page_data| page_data.strokes.len())
+        else {
+            return Vec::new();
         };
-        for index in visible {
-            self.ensure_path(page, index);
+        let positions = match view {
+            Some(rect) => self.page_query(page).in_rect(rect),
+            None => (0..stroke_count).collect(),
+        };
+        for &position in &positions {
+            self.ensure_path(page, position);
         }
+        positions
     }
 
     #[allow(unused_must_use)]
@@ -4616,23 +4923,37 @@ impl State {
         view: Option<Rect>,
         dark_canvas: bool,
     ) {
-        self.ensure_page_paths(page, view);
+        let started = perf_start();
+        let positions = self.ensure_page_paths(page, view);
+        let drawn = positions.len();
+        let total = self
+            .note
+            .as_ref()
+            .and_then(|note| note.pages.get(page))
+            .map(|page_data| page_data.strokes.len())
+            .unwrap_or(0);
         let Some(note) = &self.note else {
             return;
         };
         let Some(page_data) = note.pages.get(page) else {
             return;
         };
-        for stroke in page_data.strokes.iter() {
-            if let Some(cached) = self.path_cache.get(&stroke.id) {
-                if let (Some(rect), Some(bounds)) = (view, cached.bounds) {
-                    if !bounds.intersects(rect.x, rect.y, rect.w, rect.h) {
-                        continue;
-                    }
-                }
-                paint_stroke(ctx, stroke, &cached.path, 1.0, dark_canvas);
-            }
+        for position in positions {
+            let Some(stroke) = page_data.strokes.get(position) else {
+                continue;
+            };
+            let Some(cached) = self.path_cache.get(&stroke.id) else {
+                continue;
+            };
+            // The cached metadata carries the parsed colour and whether the
+            // stroke needs the pressure outline, so painting never re-walks the
+            // points or re-parses the hex colour.
+            let meta = self.spatial.get_meta(stroke.id);
+            paint_stroke(ctx, stroke, meta, &cached.path, 1.0, dark_canvas);
         }
+        perf_log("page strokes", started, || {
+            format!("{drawn} of {total} strokes")
+        });
     }
 
     #[allow(unused_must_use)]
@@ -4764,7 +5085,7 @@ impl State {
                                     ctx.new_path();
                                     ctx.append_path(&path.path);
                                     ctx.set_source_rgba(0.20, 0.48, 0.95, 0.28);
-                                    if pressure_varies(stroke) {
+                                    if self.stroke_has_pressure(stroke) {
                                         // Same as the eraser preview: the cached
                                         // path is an outline, so fill it and
                                         // trace the edge to keep the halo visible.
@@ -4878,8 +5199,14 @@ fn ink_on_dark_canvas(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     }
 }
 
-fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool) {
-    let (r, g, b) = hex_to_cairo(&stroke.color);
+fn set_stroke_style(
+    ctx: &Context,
+    stroke: &Stroke,
+    rgb: (f64, f64, f64),
+    alpha: f64,
+    dark_canvas: bool,
+) {
+    let (r, g, b) = rgb;
     let (r, g, b) = if dark_canvas {
         ink_on_dark_canvas(r, g, b)
     } else {
@@ -4897,11 +5224,17 @@ fn set_stroke_style(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: boo
 
 /// Paint the inside of a filled shape with a wash of its own colour, leaving
 /// the outline to be drawn on top by the caller.
-fn fill_shape_wash(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool) -> bool {
+fn fill_shape_wash(
+    ctx: &Context,
+    stroke: &Stroke,
+    rgb: (f64, f64, f64),
+    alpha: f64,
+    dark_canvas: bool,
+) -> bool {
     if stroke.shape.is_none() || !stroke.filled {
         return false;
     }
-    let (r, g, b) = hex_to_cairo(&stroke.color);
+    let (r, g, b) = rgb;
     let (r, g, b) = if dark_canvas {
         ink_on_dark_canvas(r, g, b)
     } else {
@@ -4913,16 +5246,33 @@ fn fill_shape_wash(ctx: &Context, stroke: &Stroke, alpha: f64, dark_canvas: bool
 }
 
 /// Paint a built path. A pressure-varying stroke stores its filled outline, so
-/// it is filled rather than stroked.
-fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_canvas: bool) {
-    set_stroke_style(ctx, stroke, alpha, dark_canvas);
+/// it is filled rather than stroked. The cached `meta` supplies the parsed
+/// colour and the pressure flag, so a repaint never touches the point list; a
+/// stroke the index does not know yet (a live stroke) falls back to reading it.
+fn paint_stroke(
+    ctx: &Context,
+    stroke: &Stroke,
+    meta: Option<&StrokeMeta>,
+    path: &Path,
+    alpha: f64,
+    dark_canvas: bool,
+) {
+    let rgb = match meta {
+        Some(meta) => meta.rgb,
+        None => hex_to_cairo(&stroke.color),
+    };
+    let has_pressure = match meta {
+        Some(meta) => meta.has_pressure,
+        None => pressure_varies(stroke),
+    };
+    set_stroke_style(ctx, stroke, rgb, alpha, dark_canvas);
     ctx.new_path();
     ctx.append_path(path);
-    if pressure_varies(stroke) {
+    if has_pressure {
         let _ = ctx.fill();
         return;
     }
-    if fill_shape_wash(ctx, stroke, alpha, dark_canvas) {
+    if fill_shape_wash(ctx, stroke, rgb, alpha, dark_canvas) {
         // The wash kept the path, so the stroke draws its outline over it.
         let _ = ctx.stroke_preserve();
         ctx.new_path();
@@ -4935,14 +5285,15 @@ fn paint_stroke(ctx: &Context, stroke: &Stroke, path: &Path, alpha: f64, dark_ca
 /// export, which builds the page transform instead of a cache path.
 pub(crate) fn draw_stroke(ctx: &Context, stroke: &Stroke, alpha: f64) {
     // Exports always land on white paper.
-    set_stroke_style(ctx, stroke, alpha, false);
+    let rgb = hex_to_cairo(&stroke.color);
+    set_stroke_style(ctx, stroke, rgb, alpha, false);
     ctx.new_path();
     build_stroke_path(ctx, stroke);
     if pressure_varies(stroke) {
         let _ = ctx.fill();
         return;
     }
-    if fill_shape_wash(ctx, stroke, alpha, false) {
+    if fill_shape_wash(ctx, stroke, rgb, alpha, false) {
         let _ = ctx.stroke_preserve();
         ctx.new_path();
         return;
@@ -5265,7 +5616,7 @@ fn draw_live_stroke(
     scratch_ctx.new_path();
     build_live_stroke_path(scratch_ctx, stroke, zoom, scratch);
     if let Ok(path) = scratch_ctx.copy_path() {
-        paint_stroke(ctx, stroke, &path, 1.0, dark_canvas);
+        paint_stroke(ctx, stroke, None, &path, 1.0, dark_canvas);
     }
 }
 
@@ -5637,6 +5988,197 @@ mod tests {
         assert!(pdf_needs_render(&state.pdf_pages, 1, 1.0));
     }
 
+    /// Render page 0 with the camera origin at `view`'s corner, optionally
+    /// without culling, and return the pixels.
+    fn render_page(
+        state: &mut State,
+        view: Rect,
+        cull: Option<Rect>,
+        (w, h): (i32, i32),
+    ) -> Vec<u8> {
+        let mut surface = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        {
+            let ctx = Context::new(&surface).unwrap();
+            ctx.set_antialias(cairo::Antialias::Best);
+            ctx.translate(-view.x, -view.y);
+            state.draw_page_strokes(&ctx, 0, cull, false);
+        }
+        pixels(&mut surface)
+    }
+
+    #[test]
+    fn a_culled_page_paints_the_same_pixels_in_the_same_z_order() {
+        // Overlapping pen and highlighter strokes, so a wrong z-order or a
+        // missed candidate would show up in the pixels.
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "z-order");
+        for i in 0..60u64 {
+            let x = 40.0 + (i % 10) as f64 * 55.0;
+            let y = 40.0 + (i / 10) as f64 * 40.0;
+            note.pages[0].strokes.push(Stroke {
+                id: i + 1,
+                tool: if i % 5 == 0 {
+                    StrokeTool::Highlighter
+                } else {
+                    StrokeTool::Pen
+                },
+                color: if i % 3 == 0 { "#c0392b" } else { "#23262b" }.into(),
+                width: 6.0,
+                points: vec![
+                    Point { x, y, p: 0.5 },
+                    Point {
+                        x: x + 90.0,
+                        y: y + 30.0,
+                        p: 0.9,
+                    },
+                    Point {
+                        x: x + 150.0,
+                        y: y + 10.0,
+                        p: 0.5,
+                    },
+                ],
+                shape: None,
+                filled: false,
+            });
+        }
+        state.note = Some(note);
+        state.rebuild_spatial();
+
+        let view = Rect {
+            x: 60.0,
+            y: 50.0,
+            w: 300.0,
+            h: 200.0,
+        };
+        // The surface shows exactly the view, so a stroke from outside it has
+        // nowhere to leak into.
+        let culled = render_page(&mut state, view, Some(view), (300, 200));
+        let whole = render_page(&mut state, view, None, (300, 200));
+        assert_eq!(
+            pixel_diff(&culled, &whole),
+            0,
+            "the culled draw must match an unculled one"
+        );
+
+        // And the candidate set really is a subset, not the whole page.
+        let visible = state.page_query(0).in_rect(view);
+        assert!(
+            visible.len() < 60,
+            "culling found {} strokes",
+            visible.len()
+        );
+        assert!(!visible.is_empty());
+    }
+
+    #[test]
+    fn moving_strokes_moves_their_grid_bounds() {
+        let mut state = state_with_stroke();
+        state.rebuild_spatial();
+        let before = state
+            .spatial
+            .get_meta(1)
+            .expect("meta")
+            .bounds
+            .expect("bounds");
+        let near_origin = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 40.0,
+            h: 40.0,
+        };
+        let after_move = Rect {
+            x: 90.0,
+            y: 0.0,
+            w: 40.0,
+            h: 40.0,
+        };
+        assert_eq!(state.page_query(0).in_rect(near_origin), vec![0]);
+
+        // The drag moves the points and the index entry by the same step.
+        state.note_strokes_moved(0, &[1], 100.0, 0.0);
+        for stroke in state.note.as_mut().unwrap().pages[0].strokes.iter_mut() {
+            for point in &mut stroke.points {
+                point.x += 100.0;
+            }
+        }
+        let after = state
+            .spatial
+            .get_meta(1)
+            .expect("meta")
+            .bounds
+            .expect("bounds");
+        assert!(
+            (after.x - (before.x + 100.0)).abs() < 1e-9,
+            "bounds did not follow the move: {after:?}"
+        );
+        assert!(
+            state.page_query(0).in_rect(near_origin).is_empty(),
+            "the stroke must leave the old viewport"
+        );
+        assert_eq!(state.page_query(0).in_rect(after_move), vec![0]);
+    }
+
+    #[test]
+    fn the_grid_follows_erases_and_their_undo() {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "erase");
+        for i in 0..5u64 {
+            note.pages[0].strokes.push(Stroke {
+                id: i + 1,
+                tool: StrokeTool::Pen,
+                color: "#000000".into(),
+                width: 4.0,
+                points: vec![
+                    Point {
+                        x: 20.0 + i as f64 * 40.0,
+                        y: 20.0,
+                        p: 0.5,
+                    },
+                    Point {
+                        x: 40.0 + i as f64 * 40.0,
+                        y: 40.0,
+                        p: 0.5,
+                    },
+                ],
+                shape: None,
+                filled: false,
+            });
+        }
+        state.note = Some(note);
+        state.rebuild_spatial();
+
+        // Erase the stroke in the middle exactly as `pointer_up` does.
+        let removed = state.note.as_mut().unwrap().pages[0].strokes.remove(2);
+        state.note_stroke_removed(0, removed.id);
+        let action = Action::Erase {
+            page: 0,
+            items: vec![(2, removed.clone())],
+        };
+        assert!(state.erase_hits(0, 120.0, 30.0, 6.0).is_empty());
+        // The strokes behind it shifted down one position.
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[0].strokes[2].id,
+            removed.id + 1
+        );
+        let whole_page = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 260.0,
+            h: 100.0,
+        };
+        assert_eq!(state.page_query(0).in_rect(whole_page), vec![0, 1, 2, 3]);
+
+        // Undo puts it back at its old position and the grid finds it again.
+        assert!(state.apply_action(&action, false));
+        state.sync_spatial_action(&action, false);
+        assert_eq!(
+            state.note.as_ref().unwrap().pages[0].strokes[2].id,
+            removed.id
+        );
+        assert_eq!(state.erase_hits(0, 120.0, 30.0, 6.0), vec![2]);
+        assert_eq!(state.page_query(0).in_rect(whole_page), vec![0, 1, 2, 3, 4]);
+    }
+
     fn state_with_stroke() -> State {
         let mut state = State::new();
         let mut note = Note::new(NoteKind::Infinite, "test");
@@ -5779,27 +6321,13 @@ mod tests {
         marker.tool = StrokeTool::Highlighter;
         note.pages[0].strokes = vec![pen, marker];
         state.note = Some(note);
+        state.rebuild_spatial();
 
-        let every = erase_hits_cached(
-            state.note.as_ref(),
-            &state.bounds_cache,
-            &state.bounds_dirty,
-            0,
-            (50.0, 50.0),
-            10.0,
-            false,
-        );
+        let every = state.erase_hits(0, 50.0, 50.0, 10.0);
         assert_eq!(every.len(), 2);
 
-        let markers = erase_hits_cached(
-            state.note.as_ref(),
-            &state.bounds_cache,
-            &state.bounds_dirty,
-            0,
-            (50.0, 50.0),
-            10.0,
-            true,
-        );
+        state.eraser_marker_only = true;
+        let markers = state.erase_hits(0, 50.0, 50.0, 10.0);
         assert_eq!(markers, vec![1], "only the highlighter should be hit");
     }
 
@@ -5920,6 +6448,219 @@ mod tests {
             state.note.as_ref().unwrap().pages[0].pattern,
             PaperPattern::Grid
         );
+    }
+
+    // ---- Patch A verification and benchmark ---------------------------------
+
+    /// Deterministic generator so the heavy-page benchmark needs no `rand`.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_f64(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// The heaviest page of the measured `sumi.db`: 9,361 strokes, 123,360
+    /// sample points, 99.7% of the strokes pressure aware, spread over the
+    /// 7,800 x 7,800 world units of a page at full zoom out.
+    fn heavy_page_state() -> State {
+        const STROKES: usize = 9_361;
+        const WIDE_STROKES: usize = 1_667; // gives exactly 123,360 points
+        const WITH_PRESSURE: usize = 9_333; // 99.7% of 9,361
+        const SPAN: f64 = 7_800.0;
+
+        let mut rng = Lcg(0x5eed_1234);
+        let mut strokes = Vec::with_capacity(STROKES);
+        for i in 0..STROKES {
+            // 1,667 long strokes give exactly the 123,360 points of the note.
+            let sample_count = 13 + usize::from(i < WIDE_STROKES);
+            let x = rng.next_f64() * SPAN;
+            let y = rng.next_f64() * SPAN;
+            let angle = rng.next_f64() * TAU;
+            let length = 8.0 + rng.next_f64() * 60.0;
+            let pressure = i < WITH_PRESSURE;
+            let mut points = Vec::with_capacity(sample_count);
+            for sample in 0..sample_count {
+                let t = sample as f64 / (sample_count - 1) as f64;
+                let p = if pressure {
+                    0.5 + 0.45 * (t * PI).sin()
+                } else {
+                    0.5
+                };
+                points.push(Point {
+                    x: x + angle.cos() * length * t,
+                    y: y + angle.sin() * length * t,
+                    p,
+                });
+            }
+            strokes.push(Stroke {
+                id: i as u64 + 1,
+                tool: if !pressure && i % 4 == 0 {
+                    StrokeTool::Highlighter
+                } else {
+                    StrokeTool::Pen
+                },
+                color: if i % 7 == 0 { "#c0392b" } else { "#23262b" }.into(),
+                width: 1.0 + rng.next_f64() * 5.0,
+                points,
+                shape: None,
+                filled: false,
+            });
+        }
+        assert_eq!(strokes.len(), STROKES);
+
+        let mut note = Note::new(NoteKind::Infinite, "heavy");
+        note.pages[0].strokes = strokes;
+        let mut state = State::new();
+        state.note = Some(note);
+        state.rebuild_spatial();
+        assert_eq!(state.spatial.len(), STROKES);
+        state
+    }
+
+    /// Patch A verification: the three numbers the optimisation plan targets,
+    /// measured on a page as heavy as the real note, plus the proof that the
+    /// culled paths still cover the ink.
+    ///
+    /// Debug builds run everything several times slower, so the assertion
+    /// ceilings are widened there; the measured timings are always printed.
+    #[test]
+    fn heavy_page_stays_within_the_patch_a_budgets() {
+        let (w, h) = (1280, 800);
+        let mut state = heavy_page_state();
+        state.width = w;
+        state.height = h;
+        state.camera = Camera {
+            tx: -320.0,
+            ty: -260.0,
+            zoom: 1.0,
+        };
+        state.cache_dirty = true;
+
+        // ---- 1. Repaint after one committed stroke ---------------------------
+        let mut cache = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        state.repaint_cache(&cache, w, h, 1.0, None);
+        state.cache_camera = state.camera;
+        assert!(
+            ink_pixels(&mut cache) > 0,
+            "the culled draw has to paint the ink"
+        );
+        let view = state.view_bounds();
+        let visible = state.ensure_page_paths(0, Some(view));
+        assert!(
+            visible.len() < 2_000,
+            "the viewport should only reach a fraction of the 9,361 strokes, got {}",
+            visible.len()
+        );
+        let ctx = Context::new(&cache).unwrap();
+        // A stroke-sized damaged region, as `pointer_up` damages one.
+        let region = Rect {
+            x: 340.0,
+            y: 280.0,
+            w: 180.0,
+            h: 90.0,
+        };
+        state.repaint_region(&ctx, w, h, 1.0, region);
+        let reps = 30;
+        let started = std::time::Instant::now();
+        for _ in 0..reps {
+            state.repaint_region(&ctx, w, h, 1.0, region);
+        }
+        let repaint = started.elapsed() / reps;
+
+        // ---- 2. Eraser hit test on the same page ----------------------------
+        let target = state.note.as_ref().unwrap().pages[0].strokes[4_000].clone();
+        let (ex, ey) = (target.points[6].x, target.points[6].y);
+        let hits = state.erase_hits(0, ex, ey, 13.0);
+        assert!(
+            !hits.is_empty(),
+            "the eraser should find the stroke under it"
+        );
+        let queries = 2_000;
+        let started = std::time::Instant::now();
+        for _ in 0..queries {
+            std::hint::black_box(state.erase_hits(0, ex, ey, 13.0));
+        }
+        let eraser = started.elapsed() / queries;
+
+        // ---- 3. A continuous zoom frame ------------------------------------
+        // While zooming, the frame paints the cached surface with a cheap
+        // transform instead of rebuilding the scene.
+        let screen = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        let frame_ctx = Context::new(&screen).unwrap();
+        let frames = 120;
+        let started = std::time::Instant::now();
+        for step in 0..frames {
+            let ratio = 1.0 + (step as f64) * 0.001;
+            let _ = frame_ctx.save();
+            frame_ctx.translate(640.0 - 640.0 * ratio, 400.0 - 400.0 * ratio);
+            frame_ctx.scale(ratio, ratio);
+            let _ = frame_ctx.set_source_surface(&cache, 0.0, 0.0);
+            let _ = frame_ctx.paint();
+            let _ = frame_ctx.restore();
+        }
+        let zoom_frame = started.elapsed() / frames;
+
+        // Reference: what a full viewport rebuild of the same page costs.
+        let started = std::time::Instant::now();
+        state.repaint_cache(&screen, w, h, 1.0, None);
+        let full_frame = started.elapsed();
+
+        // ---- Report --------------------------------------------------------
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "heavy page: 9,361 strokes / 123,360 points\n  \
+             damaged repaint ({}x{} world units, {} strokes in view): {:.3}ms\n  \
+             eraser hit test ({} hits): {:.3}us\n  \
+             zoom frame (cached surface blit): {:.3}ms\n  \
+             full viewport rebuild (reference): {:.3}ms",
+            region.w as i32,
+            region.h as i32,
+            visible.len(),
+            ms(repaint),
+            hits.len(),
+            eraser.as_secs_f64() * 1e6,
+            ms(zoom_frame),
+            ms(full_frame),
+        );
+
+        // The plan's budgets: < 3ms per stroke repaint, < 0.5ms per eraser hit
+        // test, < 2ms per zoom frame. A debug build is roughly an order of
+        // magnitude slower, so it gets a widened ceiling instead of a false
+        // failure; `cargo test --release` checks the real numbers.
+        let slack = if cfg!(debug_assertions) { 20.0 } else { 1.0 };
+        assert!(
+            ms(repaint) < 3.0 * slack,
+            "stroke repaint took {:.3}ms",
+            ms(repaint)
+        );
+        assert!(
+            ms(eraser) < 0.5 * slack,
+            "eraser hit test took {:.3}ms",
+            ms(eraser)
+        );
+        assert!(
+            ms(zoom_frame) < 2.0 * slack,
+            "zoom frame took {:.3}ms",
+            ms(zoom_frame)
+        );
+    }
+
+    /// Number of non-transparent pixels in a surface, used to prove the culled
+    /// draw still paints the ink.
+    fn ink_pixels(surface: &mut ImageSurface) -> usize {
+        let stride = surface.stride() as usize;
+        let height = surface.height() as usize;
+        let data = surface.data().unwrap();
+        (0..height)
+            .flat_map(|row| (0..stride / 4).map(move |col| row * stride + col * 4))
+            .filter(|offset| data[offset + 3] > 0)
+            .count()
     }
 
     fn render_state(
@@ -6208,7 +6949,7 @@ mod tests {
         state.note.as_mut().unwrap().pages[0]
             .strokes
             .push(added.clone());
-        state.bounds_dirty.set(true);
+        state.sync_spatial();
         state.damage_stroke(&added);
         let previous = state.cache.take();
         let damaged = render_state(&mut state, 640, 480, previous);
@@ -6288,7 +7029,7 @@ mod tests {
             page: 0,
             items: vec![(37, removed.clone())],
         };
-        state.bounds_dirty.set(true);
+        state.sync_spatial();
         state.damage_stroke(&removed);
         let previous = state.cache.take();
         let damaged = render_state(&mut state, 640, 480, previous);
@@ -6302,7 +7043,7 @@ mod tests {
         state.cache = Some(render_state(&mut state, 640, 480, None));
         state.cache_camera = state.camera;
         assert!(state.apply_action(&action, false));
-        state.bounds_dirty.set(true);
+        state.sync_spatial();
         state.damage_action(&action);
         let previous = state.cache.take();
         let damaged = render_state(&mut state, 640, 480, previous);
@@ -6508,7 +7249,7 @@ mod tests {
         let surface = ImageSurface::create(Format::A8, size, size).unwrap();
         {
             let ctx = Context::new(&surface).unwrap();
-            set_stroke_style(&ctx, stroke, 1.0, false);
+            set_stroke_style(&ctx, stroke, hex_to_cairo(&stroke.color), 1.0, false);
             ctx.new_path();
             build_stroke_path(&ctx, stroke);
             if pressure_varies(stroke) {
@@ -6681,7 +7422,7 @@ mod tests {
         state.note.as_mut().unwrap().pages[0]
             .strokes
             .push(added.clone());
-        state.bounds_dirty.set(true);
+        state.sync_spatial();
         state.damage_stroke(&added);
         let previous = state.cache.take();
         let damaged = render_state(&mut state, 700, 620, previous);
