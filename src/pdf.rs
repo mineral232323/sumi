@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 
 use cairo::{Context, Format, ImageSurface, ImageSurfaceDataOwned};
@@ -96,11 +97,15 @@ pub struct RenderJob {
     pub index: usize,
     pub generation: u64,
     pub width_px: f64,
+    /// Bitmap scale the caller asked for, echoed back in `RenderDone` so the
+    /// caller knows which zoom step the finished surface belongs to.
+    pub scale: f64,
 }
 
 pub struct RenderDone {
     pub index: usize,
     pub generation: u64,
+    pub scale: f64,
     /// `None` when the page could not be rendered.
     pub page: Option<ImageSurfaceDataOwned>,
 }
@@ -147,11 +152,15 @@ fn worker() -> &'static Worker {
                     let finished = finish.send(RenderDone {
                         index: job.index,
                         generation: job.generation,
+                        scale: job.scale,
                         page,
                     });
                     if finished.is_err() {
                         break;
                     }
+                    // The page is in the channel: let the main thread know so it
+                    // can show it without polling for completions.
+                    wake_main_thread();
                 }
             });
         if let Err(error) = spawned {
@@ -174,6 +183,77 @@ pub fn next_rendered() -> Option<RenderDone> {
     worker().done.lock().ok()?.try_recv().ok()
 }
 
+/// A callback the render thread runs when a page lands. It is called from the
+/// render thread, so it must hand the work to the main thread itself (the
+/// canvas posts a `glib` invoke) and must not touch GTK widgets directly.
+type Notifier = dyn Fn() + Send + Sync + 'static;
+
+/// Registered notifiers, held weakly so a closed canvas does not keep its
+/// callback (and itself) alive; dead entries are pruned when the list is used.
+fn notifiers() -> &'static Mutex<Vec<Weak<Notifier>>> {
+    static NOTIFIERS: OnceLock<Mutex<Vec<Weak<Notifier>>>> = OnceLock::new();
+    NOTIFIERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Whether a wake has been sent to the main thread and not handled yet, so a
+/// burst of finished pages collapses into one callback.
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Register the callback that runs when the render thread finishes a page.
+/// Keep the returned handle alive for as long as the wakeups are wanted; the
+/// list only holds it weakly.
+pub fn set_on_rendered<F>(callback: F) -> Arc<Notifier>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let callback: Arc<Notifier> = Arc::new(callback);
+    if let Ok(mut list) = notifiers().lock() {
+        list.retain(|weak| weak.strong_count() > 0);
+        list.push(Arc::downgrade(&callback));
+    }
+    // A fresh registration starts a fresh wake window.
+    WAKE_PENDING.store(false, Ordering::SeqCst);
+    callback
+}
+
+/// Forget every registered notifier.
+pub fn clear_on_rendered() {
+    if let Ok(mut list) = notifiers().lock() {
+        list.clear();
+    }
+    WAKE_PENDING.store(false, Ordering::SeqCst);
+}
+
+/// Take the pending wake. The main thread calls this when it starts handling a
+/// wakeup, so pages finishing during the handler schedule another one, while a
+/// page finishing before it is handled does not pile up callbacks.
+pub fn take_wake() -> bool {
+    WAKE_PENDING.swap(false, Ordering::SeqCst)
+}
+
+/// Tell the main thread that a page is ready, unless a wake is already queued.
+fn wake_main_thread() {
+    if WAKE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let callbacks: Vec<Arc<Notifier>> = match notifiers().lock() {
+        Ok(mut list) => {
+            list.retain(|weak| weak.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    if callbacks.is_empty() {
+        // Nobody is listening; leave the flag clear so a later canvas still
+        // gets woken.
+        WAKE_PENDING.store(false, Ordering::SeqCst);
+        return;
+    }
+    for callback in callbacks {
+        callback();
+    }
+}
+
 /// Read the page count and proportional world sizes (width = PAGE_WIDTH).
 pub fn inspect(path: &Path) -> Result<(usize, Vec<[f64; 2]>), String> {
     let doc = PdfDoc::open(path)?;
@@ -192,4 +272,42 @@ pub fn inspect(path: &Path) -> Result<(usize, Vec<[f64; 2]>), String> {
         }
     }
     Ok((doc.page_count, sizes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_burst_of_finished_pages_wakes_the_main_thread_once() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let handle = set_on_rendered({
+            let count = count.clone();
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // Two pages finishing before the main thread handles the wake schedule
+        // a single callback.
+        wake_main_thread();
+        wake_main_thread();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(take_wake());
+
+        // Taking the wake reopens the window for the next page.
+        wake_main_thread();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(take_wake());
+        assert!(!take_wake());
+
+        drop(handle);
+        clear_on_rendered();
+        // Without a live notifier the wake is dropped instead of blocking the
+        // next registration.
+        wake_main_thread();
+        assert!(!take_wake());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
 }
