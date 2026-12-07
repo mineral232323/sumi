@@ -1,9 +1,6 @@
 mod app;
 mod canvas;
 mod export;
-// Patch B draws the canvas through GSK render nodes; the helpers are wired up
-// once `SumiCanvas` replaces the `DrawingArea`, and are unit tested today.
-#[allow(dead_code)]
 mod gsk_draw;
 mod icons;
 mod model;

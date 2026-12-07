@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
@@ -6,16 +6,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cairo::{Context, FontSlant, FontWeight, Format, ImageSurface, Path};
+use glib::subclass::prelude::ObjectSubclassIsExt;
 use gtk::gdk;
 use gtk::glib;
+use gtk::graphene;
+use gtk::gsk;
+use gtk::pango;
 use gtk::prelude::*;
 
+use crate::gsk_draw;
 use crate::model::{
     hex_to_cairo, Note, NoteKind, Page, PaperPattern, PaperSize, Point, Rect, ShapeKind, Stroke,
     StrokeTool, A4_RATIO, INFINITE_GRID, PAGE_WIDTH,
 };
 use crate::pdf::{self, PdfDoc};
 use crate::spatial::{SpatialIndex, StrokeMeta};
+use crate::tiles::{self, TileCache, TileKey, TileRequest};
 
 /// How far stylus pressure may widen or narrow a pen stroke, as a fraction of
 /// the chosen size. Pressure 0.5 — what a mouse or touch screen reports — keeps
@@ -39,7 +45,18 @@ const LIVE_OUTLINE_SPACING: f64 = 2.5;
 /// would otherwise grow the stack without limit.
 const UNDO_LIMIT: usize = 400;
 
+/// Corner radius of a page card. The GSK helpers in `gsk_draw` use the same
+/// value, so the rounded clip the ink and the PDF bitmap are cut with lines up
+/// with the paper they sit on.
+const PAGE_RADIUS: f32 = 7.0;
+
+/// Tiles that may be rasterised in one frame. A tile of a heavy page costs a
+/// few milliseconds, so the sharpening pass after a zoom is spread over frames
+/// instead of stalling the frame that ended the zoom.
+const TILES_PER_FRAME: usize = 2;
+
 /// Gradient stop offsets of the infinite canvas paper, innermost first.
+#[allow(dead_code)]
 const GRADIENT_OFFSETS: [f64; 3] = [0.0, 0.65, 1.0];
 
 /// Bitmap scales a PDF page may be rendered at. Snapping to a ladder means a
@@ -533,11 +550,27 @@ enum Action {
 }
 
 struct CachedPdf {
+    #[allow(dead_code)]
     surface: ImageSurface,
+    /// The same bitmap uploaded once as a GPU texture, which is what
+    /// `WidgetImpl::snapshot` draws. `None` only when the upload failed.
+    texture: Option<gdk::MemoryTexture>,
     /// Bitmap scale (see `PDF_SCALE_STEPS`) the surface was rendered at. A page
     /// rendered for an older zoom step keeps being drawn, stretched, until the
     /// bitmap for the current step arrives.
     scale: f64,
+}
+
+impl CachedPdf {
+    /// Wrap a freshly rendered page bitmap, uploading it for the GSK path.
+    fn new(surface: ImageSurface, scale: f64) -> Self {
+        let texture = tiles::copy_surface_to_texture(&surface);
+        Self {
+            surface,
+            texture,
+            scale,
+        }
+    }
 }
 
 thread_local! {
@@ -605,10 +638,12 @@ struct State {
     cache: Option<ImageSurface>,
     /// Second frame buffer, swapped with `cache` so a panned frame reuses the
     /// surface that was on screen instead of allocating a new one.
+    #[allow(dead_code)]
     cache_spare: Option<ImageSurface>,
     cache_dirty: bool,
     /// Camera the current cache was rendered with, so a pure pan can blit the
     /// old cache shifted instead of re-rendering the whole scene.
+    #[allow(dead_code)]
     cache_camera: Camera,
     /// Camera interpolation, zoom debounce and pan inertia.
     anim: CameraAnim,
@@ -617,9 +652,11 @@ struct State {
     live_points: RefCell<Vec<Point>>,
     /// Cached paper gradient for the infinite canvas, keyed by viewport size
     /// and theme.
+    #[allow(dead_code)]
     background: Option<(bool, ImageSurface)>,
     /// Cached grid tile for the infinite canvas, keyed by theme and tile size,
     /// so a frame only builds one when the zoom step or the theme changes.
+    #[allow(dead_code)]
     grid_tile: Option<GridTile>,
     /// World-space region the cache must redraw, if only part of it changed.
     /// Lets committing a stroke repaint just that stroke instead of the whole
@@ -635,6 +672,17 @@ struct State {
     /// Stroke id -> position in each page's `strokes` vector, so the grid's
     /// candidates are drawn back in exact z-order.
     page_order: Vec<PageOrder>,
+    /// World-space tiles of already rasterised, uploaded ink. `snapshot` draws
+    /// these as GPU textures, so a pan or a zoom is a transform over bitmaps
+    /// instead of a Cairo repaint of the whole viewport.
+    tile_cache: TileCache,
+    /// Cairo paths the tile rasteriser reuses between tiles and frames, keyed
+    /// by stroke id like `path_cache`. The values are plain `cairo::Path`s
+    /// because that is what `tiles::rasterize_stroke_tile` takes.
+    tile_paths: HashMap<u64, Path>,
+    /// Tiles a rasterisation found no ink for, so they are not attempted again
+    /// on every frame until the page changes.
+    empty_tiles: HashSet<TileKey>,
     /// Buffers reused by every spatial query.
     spatial_scratch: RefCell<SpatialScratch>,
     _scratch_surface: ImageSurface,
@@ -702,6 +750,9 @@ impl State {
             path_cache: HashMap::new(),
             spatial: SpatialIndex::new(),
             page_order: Vec::new(),
+            tile_cache: TileCache::new(tiles::DEFAULT_MAX_TILES),
+            tile_paths: HashMap::new(),
+            empty_tiles: HashSet::new(),
             spatial_scratch: RefCell::new(SpatialScratch::default()),
             _scratch_surface: scratch_surface,
             scratch_ctx,
@@ -847,6 +898,50 @@ impl State {
         self.cache_dirty = true;
     }
 
+    /// Drop the cached tiles of `page` that overlap `rect`, so the ink of the
+    /// stroke that just changed is rasterised again and nothing else is.
+    fn invalidate_tiles(&mut self, page: usize, rect: Rect) {
+        self.tile_cache.invalidate_rect(page, rect);
+        // A tile that was empty may hold ink now.
+        self.empty_tiles.clear();
+    }
+
+    /// Drop the tile of `page` that covers a stroke's bounds, padded for its
+    /// width and antialiasing.
+    fn invalidate_stroke_tiles(&mut self, page: usize, stroke: &Stroke) {
+        let Some(bounds) = stroke_bounds(stroke) else {
+            return;
+        };
+        let pad = stroke.width + 2.0;
+        self.invalidate_tiles(
+            page,
+            Rect {
+                x: bounds.x - pad,
+                y: bounds.y - pad,
+                w: bounds.w + pad * 2.0,
+                h: bounds.h + pad * 2.0,
+            },
+        );
+    }
+
+    /// Drop the tiles of one page from their cached bounds, for a stroke that
+    /// is about to be removed from it.
+    fn invalidate_id_tiles(&mut self, page: usize, id: u64) {
+        if let Some(meta) = self.spatial.get_meta(id) {
+            if let Some(bounds) = meta.bounds {
+                self.invalidate_tiles(page, bounds);
+            }
+        }
+    }
+
+    /// Forget every tile: page geometry moved under the ink, or the theme
+    /// changed the paper colour the tiles were painted with.
+    fn clear_tiles(&mut self) {
+        self.tile_cache.clear();
+        self.tile_paths.clear();
+        self.empty_tiles.clear();
+    }
+
     /// Rebuild the spatial index and the per-page stroke order from the note.
     /// Only a load or a page operation needs this; every stroke edit updates
     /// the index in place.
@@ -860,6 +955,9 @@ impl State {
         self.page_order.clear();
         self.page_order
             .extend(pages.iter().map(PageOrder::from_page));
+        // Page inserts, removals and moves shift whole sheets, so every tile
+        // describes ink that has moved.
+        self.clear_tiles();
     }
 
     /// Make sure the index still describes the note. The cost is one sum over
@@ -896,14 +994,21 @@ impl State {
         }
         order.positions.insert(stroke.id, at);
         order.max_half_width = order.max_half_width.max(stroke_max_half_width(stroke));
+        // Only the one to four tiles the new ink overlaps are dropped; the rest
+        // of the page stays cached.
+        self.invalidate_stroke_tiles(page, stroke);
     }
 
     /// Forget a stroke that was just removed from `page`, along with its built
     /// path. Removing several strokes needs no special order: each removal
     /// shifts only the positions that sat behind it.
     fn note_stroke_removed(&mut self, page: usize, id: u64) {
+        // Drop the tiles the ink was painted into before the index forgets
+        // where it was.
+        self.invalidate_id_tiles(page, id);
         self.spatial.remove_stroke(page, id);
         self.path_cache.remove(&id);
+        self.tile_paths.remove(&id);
         let Some(order) = self.page_order.get_mut(page) else {
             return;
         };
@@ -923,8 +1028,22 @@ impl State {
             return;
         }
         for id in ids {
+            // Both where the ink was and where it lands have to be repainted.
+            self.invalidate_id_tiles(page, *id);
+            if let Some(bounds) = self.spatial.get_meta(*id).and_then(|meta| meta.bounds) {
+                self.invalidate_tiles(
+                    page,
+                    Rect {
+                        x: bounds.x + dx,
+                        y: bounds.y + dy,
+                        w: bounds.w,
+                        h: bounds.h,
+                    },
+                );
+            }
             self.spatial.move_stroke(page, *id, dx, dy);
             self.path_cache.remove(id);
+            self.tile_paths.remove(id);
         }
     }
 
@@ -970,7 +1089,9 @@ impl State {
                 self.note_strokes_moved(*page, ids, dx, dy);
             }
             Action::RecolorStrokes {
-                color, previous, ..
+                page,
+                color,
+                previous,
             } => {
                 for (id, old) in previous {
                     let ink = if forward {
@@ -978,6 +1099,9 @@ impl State {
                     } else {
                         old.as_str()
                     };
+                    // The ink colour changed, so the tiles it was painted into
+                    // have to be rasterised again.
+                    self.invalidate_id_tiles(*page, *id);
                     self.spatial.recolor_stroke(*id, ink);
                 }
             }
@@ -1074,6 +1198,7 @@ impl State {
     }
 
     /// The visible region in world coordinates.
+    #[allow(dead_code)]
     fn view_bounds(&self) -> Rect {
         let z = self.camera.zoom;
         Rect {
@@ -1211,8 +1336,501 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SumiCanvas — the GSK widget (Patch B, item 1)
+// ---------------------------------------------------------------------------
+
+mod imp {
+    use super::*;
+    use glib::subclass::prelude::*;
+    use gtk::subclass::widget::WidgetImpl;
+
+    /// Private data of [`SumiCanvas`]: nothing but the canvas state, handed over
+    /// right after construction so `WidgetImpl::snapshot` can render from it.
+    #[derive(Default)]
+    pub struct SumiCanvas {
+        state: OnceCell<Rc<RefCell<State>>>,
+    }
+
+    impl SumiCanvas {
+        /// Hand the canvas state over, once, before the widget can be shown.
+        pub(super) fn set_state(&self, state: Rc<RefCell<State>>) {
+            let _ = self.state.set(state);
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SumiCanvas {
+        const NAME: &'static str = "SumiCanvas";
+        type Type = super::SumiCanvas;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for SumiCanvas {
+        fn constructed(&self) {
+            self.parent_constructed();
+            // The canvas fills its window and takes keyboard focus, exactly as
+            // the `DrawingArea` it replaces did.
+            let widget = self.obj();
+            widget.set_hexpand(true);
+            widget.set_vexpand(true);
+            widget.set_focusable(true);
+            widget.add_css_class("sumi-canvas");
+        }
+    }
+
+    impl WidgetImpl for SumiCanvas {
+        /// The canvas fills whatever size it is given, so its size request never
+        /// depends on the other orientation.
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::ConstantSize
+        }
+
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, -1, -1, -1)
+        }
+
+        /// Nothing is laid out inside the canvas: every page position comes from
+        /// the canvas camera, so the allocation is all it needs.
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.obj().allocate(width, height, baseline, None);
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let Some(state) = self.state.get() else {
+                return;
+            };
+            let widget = self.obj();
+            snapshot_canvas(&widget, state, snapshot);
+        }
+    }
+}
+
+glib::wrapper! {
+    /// The drawing surface of the app: a `gtk::Widget` that renders the note as
+    /// GSK render nodes — textural page cards, uploaded ink tiles and vector
+    /// live strokes — instead of blitting a Cairo surface every frame.
+    pub struct SumiCanvas(ObjectSubclass<imp::SumiCanvas>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl SumiCanvas {
+    /// A canvas widget that renders `state`, wired up before it is ever shown.
+    fn new(state: &Rc<RefCell<State>>) -> Self {
+        let canvas: Self = glib::Object::new();
+        canvas.imp().set_state(state.clone());
+        canvas
+    }
+}
+
+/// Graphene rectangle of a world rectangle, for clips and shadows.
+fn graphene_rect(rect: Rect) -> graphene::Rect {
+    graphene::Rect::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.w.max(0.0) as f32,
+        rect.h.max(0.0) as f32,
+    )
+}
+
+/// Draw one frame of `state` into `snapshot`.
+///
+/// This is the whole of Patch B's rendering path: the background, the page
+/// cards, the PDF bitmaps, the cached ink tiles and the live overlays all become
+/// GSK nodes, so panning and zooming are a GPU transform over textures that are
+/// already uploaded.
+fn snapshot_canvas(area: &SumiCanvas, state: &Rc<RefCell<State>>, snapshot: &gtk::Snapshot) {
+    let (w, h) = (area.width(), area.height());
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    snapshot_canvas_sized(area, state, snapshot, w, h);
+}
+
+/// One frame of `state` at `w` by `h` logical pixels: what `snapshot_canvas`
+/// draws once the widget knows its size.
+fn snapshot_canvas_sized(
+    area: &SumiCanvas,
+    state: &Rc<RefCell<State>>,
+    snapshot: &gtk::Snapshot,
+    w: i32,
+    h: i32,
+) {
+    let started = perf_start();
+    let sf = area.scale_factor().max(1);
+    let mut pending_view = false;
+    let mut pending_tiles = false;
+    {
+        let mut s = state.borrow_mut();
+        if s.width != w || s.height != h {
+            s.width = w;
+            s.height = h;
+            s.cache = None;
+            s.cache_dirty = true;
+        }
+        if s.needs_fit {
+            s.fit_camera();
+            s.needs_fit = false;
+            pending_view = true;
+        }
+        // A note replaced or resized behind the index's back is picked up here.
+        s.sync_spatial();
+
+        let dark = style_is_dark();
+        let Some(kind) = s.note.as_ref().map(|note| note.kind) else {
+            gsk_draw::append_canvas_backdrop(snapshot, w as f32, h as f32, dark);
+            drop(s);
+            perf_log("frame", started, || format!("{w}x{h} no note"));
+            if pending_view {
+                emit_view(state);
+            }
+            return;
+        };
+
+        // The background is drawn in screen space, before the camera transform.
+        let (tx, ty, zoom) = (s.camera.tx, s.camera.ty, s.camera.zoom);
+        if kind == NoteKind::Infinite {
+            gsk_draw::append_infinite_background(snapshot, w as f32, h as f32, tx, ty, zoom, dark);
+        } else {
+            gsk_draw::append_canvas_backdrop(snapshot, w as f32, h as f32, dark);
+            // Ask the render thread for the sharpness this frame needs; the
+            // bitmaps that are already uploaded keep being drawn until it lands.
+            s.ensure_pdf(sf as f64);
+        }
+
+        let view_world = Rect {
+            x: (0.0 - tx) / zoom,
+            y: (0.0 - ty) / zoom,
+            w: w as f64 / zoom,
+            h: h as f64 / zoom,
+        };
+        let scale_bucket = tiles::tile_scale_bucket(zoom * sf as f64);
+        let dark_canvas = dark && kind == NoteKind::Infinite;
+
+        let visible: Vec<usize> = if kind == NoteKind::Infinite {
+            Vec::new()
+        } else {
+            s.layout
+                .iter()
+                .enumerate()
+                .filter(|(_, rect)| {
+                    rect.intersects(view_world.x, view_world.y, view_world.w, view_world.h)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
+        snapshot.scale(zoom as f32, zoom as f32);
+
+        if kind == NoteKind::Infinite {
+            pending_tiles = append_world_tiles(
+                &mut s,
+                snapshot,
+                0,
+                view_world,
+                None,
+                scale_bucket,
+                dark_canvas,
+            );
+        } else {
+            for &index in &visible {
+                let rect = s.layout[index];
+                let pattern = match kind {
+                    NoteKind::Paged => s
+                        .note
+                        .as_ref()
+                        .and_then(|note| note.pages.get(index))
+                        .map(|page| page.pattern)
+                        .unwrap_or(PaperPattern::Blank),
+                    _ => PaperPattern::Blank,
+                };
+                gsk_draw::append_page_card_chrome(snapshot, rect, pattern, dark);
+
+                // The imported page, drawn as the texture the render thread
+                // uploaded, stretched into the sheet.
+                if kind == NoteKind::Pdf {
+                    let texture = s
+                        .pdf_pages
+                        .get(&index)
+                        .and_then(|page| page.texture.clone());
+                    if let Some(texture) = texture {
+                        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+                            graphene_rect(rect),
+                            PAGE_RADIUS,
+                        ));
+                        gsk_draw::append_gsk_page_texture(
+                            snapshot,
+                            texture.upcast_ref(),
+                            rect,
+                            true,
+                        );
+                        snapshot.pop();
+                    }
+                }
+
+                // The ink of the page, tile by tile, clipped to the sheet.
+                let clip = gsk::RoundedRect::from_rect(graphene_rect(rect), PAGE_RADIUS);
+                snapshot.push_rounded_clip(&clip);
+                let ink_view = intersect_rect(view_world, rect);
+                if ink_view.w > 0.0
+                    && ink_view.h > 0.0
+                    && append_world_tiles(
+                        &mut s,
+                        snapshot,
+                        index,
+                        ink_view,
+                        Some(rect),
+                        scale_bucket,
+                        false,
+                    )
+                {
+                    pending_tiles = true;
+                }
+                snapshot.pop();
+
+                gsk_draw::append_page_card_border(snapshot, rect, zoom, dark);
+            }
+        }
+
+        // Live ink, the eraser preview, the lasso and the selection box.
+        s.draw_gsk_overlay(snapshot, dark_canvas);
+
+        snapshot.restore();
+
+        if kind != NoteKind::Infinite {
+            append_page_labels(area, snapshot, &s, &visible, dark);
+        }
+
+        let detail = format!(
+            "{w}x{h} zoom {:.2} {} tile(s)",
+            s.camera.zoom,
+            s.tile_cache.len()
+        );
+        drop(s);
+        perf_log("frame", started, || detail);
+    }
+    if pending_view {
+        emit_view(state);
+    }
+    if pending_tiles {
+        // A tile the view needs is still at a coarser bucket: ask for another
+        // frame instead of rasterising the whole page in this one.
+        let weak_area = area.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(area) = weak_area.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+}
+
+/// The overlap of two world rectangles, or an empty rectangle when they do not
+/// touch.
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    Rect {
+        x,
+        y,
+        w: (right - x).max(0.0),
+        h: (bottom - y).max(0.0),
+    }
+}
+
+/// One tile ready to be drawn: the texture, and whether it has to be stretched
+/// because it comes from another scale bucket.
+struct DrawnTile {
+    texture: gdk::MemoryTexture,
+    scaled: bool,
+}
+
+/// Draw the ink tiles covering `view` in world space, out of the state's
+/// [`TileCache`].
+///
+/// A cached tile is one `append_texture`; a missing one is rasterised — up to
+/// [`TILES_PER_FRAME`] per frame — and drawn immediately, so the ink is never
+/// missing while the view settles. While a zoom is in flight the nearest cached
+/// bucket is stretched into place instead, which is what makes a pinch zoom
+/// instant. Returns whether a tile the view needs is still at another bucket,
+/// so the caller requests another frame.
+fn append_world_tiles(
+    s: &mut State,
+    snapshot: &gtk::Snapshot,
+    page: usize,
+    view: Rect,
+    page_bounds: Option<Rect>,
+    scale_bucket: f64,
+    dark_canvas: bool,
+) -> bool {
+    let mut budget = TILES_PER_FRAME;
+    let mut pending = false;
+    for (tile_x, tile_y) in tiles::visible_tile_coords(view, page_bounds) {
+        let (tile, waiting) =
+            resolve_tile(s, page, tile_x, tile_y, scale_bucket, dark_canvas, &mut budget);
+        pending |= waiting;
+        let Some(tile) = tile else {
+            continue;
+        };
+        let rect = tiles::tile_world_rect(tile_x, tile_y);
+        gsk_draw::append_gsk_page_texture(snapshot, tile.texture.upcast_ref(), rect, tile.scaled);
+    }
+    pending
+}
+
+/// Resolve one tile for drawing: from the cache, from the nearest cached bucket
+/// while a zoom is in flight, or by rasterising it.
+///
+/// `None` means the tile holds no ink, which is remembered so it is not looked
+/// at again until the page changes. The returned flag says the tile is not at
+/// `scale_bucket` yet, so another frame is due; `budget` caps how many tiles one
+/// frame may rasterise.
+fn resolve_tile(
+    s: &mut State,
+    page: usize,
+    tile_x: i32,
+    tile_y: i32,
+    scale_bucket: f64,
+    dark_canvas: bool,
+    budget: &mut usize,
+) -> (Option<DrawnTile>, bool) {
+    let key = TileKey::new(page, tile_x, tile_y, scale_bucket);
+    if let Some(texture) = s.tile_cache.get(key) {
+        return (
+            Some(DrawnTile {
+                texture,
+                scaled: false,
+            }),
+            false,
+        );
+    }
+    if s.empty_tiles.contains(&key) {
+        return (None, false);
+    }
+    // A zoom gesture only stretches what is already there: rasterising during a
+    // pinch is what made it stutter.
+    if s.anim.is_zooming {
+        if let Some(tile) = stretch_fallback(s, page, tile_x, tile_y, scale_bucket) {
+            return (Some(tile), true);
+        }
+    }
+    if *budget == 0 {
+        // Sharpening this one would cost more than this frame may spend, so the
+        // nearest bucket stands in — a soft tile is better than a blank one.
+        return match stretch_fallback(s, page, tile_x, tile_y, scale_bucket) {
+            Some(tile) => (Some(tile), true),
+            None => (None, true),
+        };
+    }
+    *budget -= 1;
+    match rasterize_tile(s, page, tile_x, tile_y, scale_bucket, dark_canvas) {
+        Some(texture) => {
+            s.tile_cache.insert(key, scale_bucket, texture.clone());
+            (
+                Some(DrawnTile {
+                    texture,
+                    scaled: false,
+                }),
+                false,
+            )
+        }
+        None => {
+            // Nothing on the page reaches this tile, so it stays clear until the
+            // ink changes and the entry is forgotten.
+            s.empty_tiles.insert(key);
+            (None, false)
+        }
+    }
+}
+
+/// The nearest cached bucket of one tile, to be drawn stretched while the sharp
+/// one is still to come.
+fn stretch_fallback(
+    s: &mut State,
+    page: usize,
+    tile_x: i32,
+    tile_y: i32,
+    scale_bucket: f64,
+) -> Option<DrawnTile> {
+    let (_scale, texture) = s
+        .tile_cache
+        .find_fallback(page, tile_x, tile_y, scale_bucket)?;
+    Some(DrawnTile {
+        texture,
+        scaled: true,
+    })
+}
+
+/// Rasterise one tile of `page` at `scale_bucket`, or `None` when no stroke can
+/// reach it.
+fn rasterize_tile(
+    s: &mut State,
+    page: usize,
+    tile_x: i32,
+    tile_y: i32,
+    scale_bucket: f64,
+    dark_canvas: bool,
+) -> Option<gdk::MemoryTexture> {
+    let note = s.note.as_ref()?;
+    let strokes = note.pages.get(page)?.strokes.as_slice();
+    if strokes.is_empty() {
+        return None;
+    }
+    let order = s.page_order.get(page)?;
+    let request = TileRequest::new(
+        page,
+        tile_x,
+        tile_y,
+        scale_bucket,
+        strokes,
+        &s.spatial,
+        &order.positions,
+    )
+    .with_dark_canvas(dark_canvas);
+    tiles::rasterize_stroke_tile(&request, &mut s.tile_paths)
+}
+
+/// Page numbers above the sheets, in screen space so they keep their size at
+/// any zoom, as `draw_page_labels` draws them.
+fn append_page_labels(
+    area: &SumiCanvas,
+    snapshot: &gtk::Snapshot,
+    state: &State,
+    visible: &[usize],
+    dark: bool,
+) {
+    let zoom = state.camera.zoom;
+    let colour = if dark {
+        gdk::RGBA::new(0.8, 0.8, 0.82, 0.55)
+    } else {
+        gdk::RGBA::new(0.25, 0.25, 0.26, 0.45)
+    };
+    let context = area.pango_context();
+    for &index in visible {
+        let rect = state.layout[index];
+        let sx = rect.x * zoom + state.camera.tx;
+        let sy = rect.y * zoom + state.camera.ty - 9.0;
+        if sy < 8.0 {
+            continue;
+        }
+        let layout = pango::Layout::new(&context);
+        layout.set_font_description(Some(&pango::FontDescription::from_string(
+            "Adwaita Sans 11",
+        )));
+        layout.set_text(&format!("{}", index + 1));
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(sx as f32 + 2.0, sy as f32));
+        snapshot.append_layout(&layout, &colour);
+        snapshot.restore();
+    }
+}
+
 pub struct Canvas {
-    pub area: gtk::DrawingArea,
+    pub area: SumiCanvas,
     state: Rc<RefCell<State>>,
     /// Token of this canvas's PDF wake handler, so it can be unregistered.
     pdf_wake_token: u64,
@@ -1229,11 +1847,10 @@ impl Drop for Canvas {
 
 impl Canvas {
     pub fn new() -> Self {
-        let area = gtk::DrawingArea::new();
-        area.set_hexpand(true);
-        area.set_vexpand(true);
-        area.set_focusable(true);
-        area.add_css_class("sumi-canvas");
+        let state = Rc::new(RefCell::new(State::new()));
+        // The widget renders straight out of `state` in `WidgetImpl::snapshot`,
+        // so it is handed over before it can be shown.
+        let area = SumiCanvas::new(&state);
         // Invisible cursor until the tool ring is drawn into the first frame's
         // cursor icon.
         let blank = glib::Bytes::from_static(&[0, 0, 0, 0]);
@@ -1241,7 +1858,6 @@ impl Canvas {
             gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8Premultiplied, &blank, 4);
         let cursor = gdk::Cursor::from_texture(&texture, 0, 0, None);
         area.set_cursor(Some(&cursor));
-        let state = Rc::new(RefCell::new(State::new()));
 
         // The render thread wakes this canvas when a PDF page lands, so no
         // timer has to poll for finished pages. Only a token crosses the thread
@@ -1277,13 +1893,6 @@ impl Canvas {
                 }
             });
         }));
-
-        area.set_draw_func({
-            let state = state.clone();
-            move |area, ctx, w, h| {
-                draw(area, &state, ctx, w, h);
-            }
-        });
 
         // Hover / cursor position. The tool ring is the window cursor, so a
         // move only records where the pointer is and never repaints.
@@ -1874,7 +2483,12 @@ impl Canvas {
             let area_w = area.downgrade();
             move |_| {
                 if let Some(area) = area_w.upgrade() {
-                    state.borrow_mut().cache_dirty = true;
+                    let mut s = state.borrow_mut();
+                    s.cache_dirty = true;
+                    // Ink on the dark infinite canvas is painted inverted, so
+                    // every tile was rasterised with the wrong colours.
+                    s.clear_tiles();
+                    drop(s);
                     area.queue_draw();
                 }
             }
@@ -2744,6 +3358,22 @@ impl Canvas {
     }
 }
 
+/// The page an action touched, when the action is about one page's ink.
+fn action_page(action: &Action) -> Option<usize> {
+    match action {
+        Action::AddStroke { page, .. }
+        | Action::Erase { page, .. }
+        | Action::AddStrokes { page, .. }
+        | Action::MoveStrokes { page, .. }
+        | Action::RecolorStrokes { page, .. } => Some(*page),
+        Action::AddPage { .. }
+        | Action::PageInsert { .. }
+        | Action::PageRemove { .. }
+        | Action::PageMove { .. }
+        | Action::PagePaper { .. } => None,
+    }
+}
+
 impl State {
     /// Cancel a damage region by overlaying the freshly rendered scene: used
     /// when only a few strokes changed and the whole frame should not be redone.
@@ -2834,6 +3464,13 @@ impl State {
             }
         }
         rects.extend(moved);
+        // The tiles the action's ink overlaps are the only ones that have to be
+        // rasterised again, in either direction of the undo.
+        if let Some(page) = action_page(action) {
+            for rect in &rects {
+                self.invalidate_tiles(page, *rect);
+            }
+        }
         match rects.into_iter().reduce(union_rect) {
             Some(rect) => self.damage_world(rect),
             None => self.invalidate_ink(),
@@ -3392,6 +4029,9 @@ fn pointer_move(s: &mut State, x: f64, y: f64, pressure: f64) {
                         s.spatial.move_stroke(page_index, stroke.id, step_x, step_y);
                     }
                     for rect in damage {
+                        // The tile the stroke left and the one it arrived in
+                        // are the only bitmaps that have to be redrawn.
+                        s.invalidate_tiles(page_index, rect);
                         s.damage_world(rect);
                     }
                     s.mark_page_changed(page_index);
@@ -3784,6 +4424,7 @@ fn segment_rect_intersects(x1: f64, y1: f64, x2: f64, y2: f64, rect: Rect) -> bo
 /// fractional rectangle makes Cairo antialias the clip edge, which leaves a
 /// half-covered column where the background bleeds into the paper, so every
 /// partial repaint is aligned to whole device pixels instead.
+#[allow(dead_code)]
 fn snap_outward(rect: Rect, dpr: f64, max_w: f64, max_h: f64) -> Rect {
     let left = (rect.x * dpr).floor() / dpr;
     let top = (rect.y * dpr).floor() / dpr;
@@ -3804,6 +4445,7 @@ fn snap_outward(rect: Rect, dpr: f64, max_w: f64, max_h: f64) -> Rect {
 /// Paper gradient stops and grid dot of the infinite canvas, in light and dark
 /// mode. Page notes already follow the theme; the infinite canvas used to stay
 /// cream, which is glaring in dark mode.
+#[allow(dead_code)]
 struct InfinitePalette {
     stops: [(f64, f64, f64); 3],
     dot: (f64, f64, f64, f64),
@@ -3811,12 +4453,14 @@ struct InfinitePalette {
 
 /// The repeating grid tile of the infinite canvas, with the theme and pixel
 /// size it was built for.
+#[allow(dead_code)]
 struct GridTile {
     dark: bool,
     size: i32,
     surface: ImageSurface,
 }
 
+#[allow(dead_code)]
 fn infinite_palette(dark: bool) -> InfinitePalette {
     if dark {
         InfinitePalette {
@@ -3891,126 +4535,10 @@ fn clamp_translation(bounds: Rect, target: Rect, dx: f64, dy: f64) -> (f64, f64)
     )
 }
 
-#[allow(unused_must_use)]
-fn draw(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, ctx: &Context, w: i32, h: i32) {
-    let started = perf_start();
-    let mut pending_view = false;
-    {
-        let mut s = state.borrow_mut();
-        if s.width != w || s.height != h {
-            s.width = w;
-            s.height = h;
-            s.cache = None;
-            s.cache_dirty = true;
-        }
-        if s.needs_fit && w > 0 && h > 0 {
-            s.fit_camera();
-            s.needs_fit = false;
-            pending_view = true;
-        }
-        let sf = area.scale_factor().max(1) as i32;
-        let needs_cache = s
-            .cache
-            .as_ref()
-            .map(|c| c.width() != w * sf || c.height() != h * sf)
-            .unwrap_or(true);
-        if needs_cache {
-            s.cache = None;
-            s.cache_dirty = true;
-        }
-        // While a zoom gesture or its interpolation is in flight the cached
-        // frame is scaled about the new camera instead of being rebuilt, so one
-        // pinch costs one redraw at the end rather than one per frame.
-        let zoom_transform = s.anim.is_zooming && s.cache.is_some();
-        if s.cache_dirty && !zoom_transform {
-            let dpr = sf as f64;
-            // Cheapest path first: the camera did not move and only a known
-            // region changed, so paint that region straight into the existing
-            // cache instead of allocating a frame and blitting the old one.
-            let in_place = s.cache.is_some()
-                && s.damage.is_some()
-                && (s.camera.tx - s.cache_camera.tx) == 0.0
-                && (s.camera.ty - s.cache_camera.ty) == 0.0
-                && (s.camera.zoom - s.cache_camera.zoom).abs() < 1e-9
-                && s.cache
-                    .as_ref()
-                    .map(|c| c.width() == w * sf && c.height() == h * sf)
-                    .unwrap_or(false);
-            if in_place {
-                let region = s.damage.take().unwrap();
-                let cache = s.cache.as_ref().unwrap();
-                if let Ok(cache_ctx) = Context::new(cache) {
-                    let quality = s.repaint_quality();
-                    cache_ctx.set_antialias(quality);
-                    cache_ctx.scale(dpr, dpr);
-                    s.repaint_region(&cache_ctx, w, h, dpr, region);
-                }
-                s.cache_dirty = false;
-            } else if let Some(surface) = s.take_cache_surface((w * sf).max(1), (h * sf).max(1)) {
-                let same_size = s
-                    .cache
-                    .as_ref()
-                    .map(|c| c.width() == w * sf && c.height() == h * sf)
-                    .unwrap_or(false);
-                let previous = if same_size { s.cache.take() } else { None };
-                s.repaint_cache(&surface, w, h, dpr, previous);
-                s.cache = Some(surface);
-                s.cache_dirty = false;
-            }
-        }
-        if let Some(cache) = &s.cache {
-            if zoom_transform {
-                // The cached frame was rendered at `cache_camera`; lay it where
-                // the current camera puts it with one scale and one shift.
-                let ratio = s.camera.zoom / s.cache_camera.zoom.max(1e-9);
-                let dx = s.camera.tx - s.cache_camera.tx * ratio;
-                let dy = s.camera.ty - s.cache_camera.ty * ratio;
-                ctx.save();
-                // Zooming out leaves uncovered margins, so the paper colour
-                // goes underneath the scaled frame.
-                let dark = style_is_dark();
-                if dark {
-                    ctx.set_source_rgb(0.075, 0.08, 0.09);
-                } else {
-                    ctx.set_source_rgb(0.918, 0.914, 0.894);
-                }
-                let _ = ctx.paint();
-                ctx.translate(dx, dy);
-                let scale = ratio / sf as f64;
-                ctx.scale(scale, scale);
-                let _ = ctx.set_source_surface(cache, 0.0, 0.0);
-                ctx.source().set_filter(cairo::Filter::Fast);
-                let _ = ctx.paint();
-                ctx.restore();
-            } else {
-                ctx.save();
-                ctx.scale(1.0 / sf as f64, 1.0 / sf as f64);
-                let _ = ctx.set_source_surface(cache, 0.0, 0.0);
-                let _ = ctx.paint();
-                ctx.restore();
-            }
-        } else {
-            s.draw_scene(ctx, w as f64, h as f64, sf as f64);
-        }
-        s.draw_overlay(ctx);
-    }
-    if pending_view {
-        emit_view(state);
-    }
-    perf_log("frame", started, || {
-        let s = state.borrow();
-        format!(
-            "{w}x{h} zoom {:.2} {}",
-            s.camera.zoom,
-            if s.cache_dirty { "rebuilt" } else { "blitted" }
-        )
-    });
-}
-
 /// Mark the view as zooming and restart the one-shot timer that rebuilds the
 /// cache at full quality once the zoom stops. Until it fires the frame is
 /// scaled instead of re-rendered.
-fn arm_zoom_debounce(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+fn arm_zoom_debounce(area: &SumiCanvas, state: &Rc<RefCell<State>>) {
     let weak = Rc::downgrade(state);
     let area = area.downgrade();
     let mut s = state.borrow_mut();
@@ -4042,7 +4570,7 @@ fn arm_zoom_debounce(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
 
 /// Start easing the camera toward `anim.target` on the next frame, unless a
 /// tick callback is already running.
-fn ensure_camera_tick(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
+fn ensure_camera_tick(area: &SumiCanvas, state: &Rc<RefCell<State>>) {
     if state.borrow().anim.tick_id.is_some() {
         return;
     }
@@ -4060,7 +4588,7 @@ fn ensure_camera_tick(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>) {
 /// camera toward its target with an exponential decay, and snap once the
 /// remaining distance is below what a pixel can show.
 fn camera_tick(
-    area: &gtk::DrawingArea,
+    area: &SumiCanvas,
     state: &Rc<RefCell<State>>,
     frame_time: i64,
 ) -> glib::ControlFlow {
@@ -4168,10 +4696,7 @@ fn collect_rendered_pages(state: &Rc<RefCell<State>>) -> bool {
         if let Some(page) = done.page {
             s.pdf_pages.insert(
                 done.index,
-                CachedPdf {
-                    surface: page.into_inner(),
-                    scale: done.scale,
-                },
+                CachedPdf::new(page.into_inner(), done.scale),
             );
             s.cache_dirty = true;
             arrived = true;
@@ -4246,6 +4771,7 @@ impl State {
     /// Filter quality for a cache repaint: the sharp one when the view is
     /// settled, a cheaper one while the camera moves or ink is being drawn,
     /// where the difference cannot be seen and the frame budget is tight.
+    #[allow(dead_code)]
     fn repaint_quality(&self) -> cairo::Antialias {
         if self.anim.is_zooming || !matches!(self.interaction, Interaction::None) {
             cairo::Antialias::Good
@@ -4257,6 +4783,7 @@ impl State {
     /// Surface to repaint the cache into. The spare one is reused whenever it
     /// is already the right pixel size, so panning swaps two surfaces instead
     /// of allocating a new frame every time.
+    #[allow(dead_code)]
     fn take_cache_surface(&mut self, pw: i32, ph: i32) -> Option<ImageSurface> {
         match self.cache_spare.take() {
             Some(spare) if spare.width() == pw && spare.height() == ph => Some(spare),
@@ -4266,7 +4793,7 @@ impl State {
 
     /// Render the tool ring into a small texture and hand it to GTK as the
     /// window cursor, so moving the pointer never repaints the canvas.
-    fn update_cursor_icon(&self, area: &gtk::DrawingArea) {
+    fn update_cursor_icon(&self, area: &SumiCanvas) {
         if !gtk::is_initialized() {
             return;
         }
@@ -4325,6 +4852,7 @@ impl State {
     /// same zoom and size, a pure camera pan is cheaper: blit it shifted and
     /// redraw only the strips the shift uncovered.
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn repaint_cache(
         &mut self,
         surface: &ImageSurface,
@@ -4340,6 +4868,7 @@ impl State {
     /// Repaint `surface` and hand back the frame it replaced, so the next
     /// repaint can reuse it.
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn repaint_cache_from(
         &mut self,
         surface: &ImageSurface,
@@ -4459,6 +4988,7 @@ impl State {
     /// Repaint `region` (world coordinates) over whatever `ctx`'s surface
     /// already holds, without touching the rest of it.
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn repaint_region(&mut self, ctx: &Context, w: i32, h: i32, dpr: f64, region: Rect) {
         let started = perf_start();
         self.repaint_region_inner(ctx, w, h, dpr, region);
@@ -4468,6 +4998,7 @@ impl State {
     }
 
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn repaint_region_inner(&mut self, ctx: &Context, w: i32, h: i32, dpr: f64, region: Rect) {
         self.sync_spatial();
         let z = self.camera.zoom;
@@ -4509,6 +5040,7 @@ impl State {
     }
 
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn draw_scene(&mut self, ctx: &Context, w: f64, h: f64, sf: f64) {
         self.draw_scene_culled(ctx, w, h, sf, None);
     }
@@ -4517,6 +5049,7 @@ impl State {
     /// During a pan only the newly exposed strips are redrawn, so this also
     /// limits the stroke rebuild to what those strips actually show.
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn draw_scene_culled(&mut self, ctx: &Context, w: f64, h: f64, sf: f64, cull: Option<Rect>) {
         let dark = style_is_dark();
         let Some(kind) = self.note.as_ref().map(|n| n.kind) else {
@@ -4570,6 +5103,7 @@ impl State {
         }
     }
 
+    #[allow(dead_code)]
     fn draw_infinite_background(&mut self, ctx: &Context, w: f64, h: f64, dark: bool) {
         let palette = infinite_palette(dark);
         // The paper gradient only depends on the viewport size and the theme,
@@ -4641,6 +5175,7 @@ impl State {
     /// A `size`×`size` tile holding one grid dot, scaled by `scale` so the
     /// repeating period is exactly the requested step. Building it every frame
     /// was pure waste: it only changes with the zoom step or the theme.
+    #[allow(dead_code)]
     fn grid_tile(
         &mut self,
         size: f64,
@@ -4671,6 +5206,7 @@ impl State {
     }
 
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn draw_page_card(&mut self, ctx: &Context, index: usize, rect: Rect, dark: bool, view: Rect) {
         let radius = 7.0;
         // Soft shadow.
@@ -4756,6 +5292,7 @@ impl State {
         let _ = ctx.stroke();
     }
 
+    #[allow(dead_code)]
     fn draw_page_labels(&self, ctx: &Context, visible: &[usize], dark: bool) {
         let z = self.camera.zoom;
         for &index in visible {
@@ -4895,6 +5432,7 @@ impl State {
     /// positions in drawing order. The grid answers which strokes the view can
     /// reach, so a frame of the heaviest page touches the few hundred under the
     /// viewport instead of all 9,361 strokes.
+    #[allow(dead_code)]
     fn ensure_page_paths(&mut self, page: usize, view: Option<Rect>) -> Vec<usize> {
         self.sync_spatial();
         let Some(stroke_count) = self
@@ -4916,6 +5454,7 @@ impl State {
     }
 
     #[allow(unused_must_use)]
+    #[allow(dead_code)]
     fn draw_page_strokes(
         &mut self,
         ctx: &Context,
@@ -4956,7 +5495,9 @@ impl State {
         });
     }
 
-    #[allow(unused_must_use)]
+    /// The Cairo twin of `draw_gsk_overlay`, kept with the offscreen frame
+    /// helpers so the widget-free render path stays complete.
+    #[allow(dead_code, unused_must_use)]
     fn draw_overlay(&mut self, ctx: &Context) {
         if self.note.is_none() {
             return;
@@ -5148,7 +5689,7 @@ impl State {
     }
 
     /// Grey out the strokes an eraser drag is about to take.
-    #[allow(unused_must_use)]
+    #[allow(dead_code, unused_must_use)]
     fn draw_erase_preview(&mut self, ctx: &Context, page: usize, hit: &[usize], zoom: f64) {
         for index in hit {
             self.ensure_path(page, *index);
@@ -5182,6 +5723,129 @@ impl State {
                 ctx.set_line_join(cairo::LineJoin::Round);
                 let _ = ctx.stroke();
             }
+        }
+    }
+
+    /// The in-progress gesture, drawn in world space as GSK render nodes.
+    ///
+    /// The live stroke is borrowed and smoothed into a reused buffer, so a fast
+    /// stroke costs one path build per frame instead of a copy of thousands of
+    /// points. `dark_canvas` inverts the ink the way the Cairo overlay does on
+    /// the dark infinite canvas.
+    fn draw_gsk_overlay(&mut self, snapshot: &gtk::Snapshot, dark_canvas: bool) {
+        if self.note.is_none() {
+            return;
+        }
+        let zoom = self.camera.zoom;
+        let infinite = self
+            .note
+            .as_ref()
+            .map(|note| note.kind == NoteKind::Infinite)
+            .unwrap_or(false);
+        let live_page = match &self.interaction {
+            Interaction::Stroke { page, .. }
+            | Interaction::Shape { page, .. }
+            | Interaction::Erase { page, .. } => Some(*page),
+            _ => None,
+        };
+
+        if let Some(page) = live_page {
+            let clip = if infinite {
+                None
+            } else {
+                self.layout.get(page).copied()
+            };
+            if let Some(rect) = clip {
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+                    graphene_rect(rect),
+                    PAGE_RADIUS,
+                ));
+            }
+            match &self.interaction {
+                Interaction::Stroke { stroke, .. } => {
+                    let mut scratch = self.live_points.borrow_mut();
+                    gsk_draw::append_gsk_live_stroke(
+                        snapshot,
+                        stroke,
+                        zoom,
+                        &mut scratch,
+                        dark_canvas,
+                    );
+                }
+                Interaction::Shape { start, current, .. } => {
+                    // The gesture only previews what it would commit, so the
+                    // shape tool's colour and width are the preview's own.
+                    let preview = Stroke {
+                        id: 0,
+                        tool: StrokeTool::Pen,
+                        color: self.color.clone(),
+                        width: self.pen_size,
+                        points: vec![
+                            Point {
+                                x: start.0,
+                                y: start.1,
+                                p: 0.5,
+                            },
+                            Point {
+                                x: current.0,
+                                y: current.1,
+                                p: 0.5,
+                            },
+                        ],
+                        shape: Some(self.shape_kind),
+                        filled: self.shape_filled,
+                    };
+                    let mut scratch = self.live_points.borrow_mut();
+                    gsk_draw::append_gsk_live_stroke(
+                        snapshot,
+                        &preview,
+                        zoom,
+                        &mut scratch,
+                        dark_canvas,
+                    );
+                }
+                Interaction::Erase { hit, .. } => {
+                    // Copy of the few strokes under the eraser, not of the page.
+                    let hit = hit.clone();
+                    let mut doomed: Vec<Stroke> = Vec::with_capacity(hit.len());
+                    if let Some(page_data) = self
+                        .note
+                        .as_ref()
+                        .and_then(|note| note.pages.get(page))
+                    {
+                        for index in &hit {
+                            if let Some(stroke) = page_data.strokes.get(*index) {
+                                doomed.push(stroke.clone());
+                            }
+                        }
+                    }
+                    for stroke in &doomed {
+                        let mut scratch = self.live_points.borrow_mut();
+                        gsk_draw::append_gsk_erase_preview(snapshot, stroke, zoom, &mut scratch);
+                    }
+                }
+                _ => {}
+            }
+            if clip.is_some() {
+                snapshot.pop();
+            }
+        }
+
+        // The box around the selected ink.
+        if let Some(page) = self.selection_page {
+            let ids = self.selection.clone();
+            let bounds = self
+                .note
+                .as_ref()
+                .and_then(|note| selection_bounds(note, page, &ids));
+            if let Some(bounds) = bounds {
+                gsk_draw::append_gsk_selection_box(snapshot, bounds, zoom);
+            }
+        }
+
+        // The lasso gesture, in world coordinates.
+        if let Interaction::Select { path, .. } = &self.interaction {
+            gsk_draw::append_gsk_lasso(snapshot, path, zoom);
         }
     }
 }
@@ -5964,10 +6628,7 @@ mod tests {
         state.note = Some(Note::new(NoteKind::Pdf, "test"));
         state.pdf_pages.insert(
             0,
-            CachedPdf {
-                surface: ImageSurface::create(Format::ARgb32, 8, 8).unwrap(),
-                scale: 1.0,
-            },
+            CachedPdf::new(ImageSurface::create(Format::ARgb32, 8, 8).unwrap(), 1.0),
         );
         state.pdf_scale = 1.0;
         state.pdf_pending.insert((0, 0));
@@ -7783,5 +8444,317 @@ mod tests {
         }
         assert!(!ink_near(&mut triangle, 50, 75));
         assert!(!ink_near(&mut triangle, 12, 12));
+    }
+
+    // ---- Patch B: tile invalidation, tile cache and the widget -------------
+
+    /// A 1x1 opaque texture: enough to say a tile is cached, and a plain CPU
+    /// object that needs no display.
+    fn tile_texture() -> gdk::MemoryTexture {
+        let bytes = glib::Bytes::from_static(&[0xff, 0xff, 0xff, 0xff]);
+        gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::A8r8g8b8, &bytes, 4)
+    }
+
+    /// A pen stroke from `(x, y)` to `(x + dx, y + dy)`.
+    fn pen_line(id: u64, x: f64, y: f64, dx: f64, dy: f64) -> Stroke {
+        Stroke {
+            id,
+            tool: StrokeTool::Pen,
+            color: "#23262b".into(),
+            width: 3.0,
+            points: vec![
+                Point { x, y, p: 0.5 },
+                Point {
+                    x: x + dx,
+                    y: y + dy,
+                    p: 0.5,
+                },
+            ],
+            shape: None,
+            filled: false,
+        }
+    }
+
+    /// A one-page infinite note holding one small stroke near the origin, with a
+    /// five by five block of tiles already uploaded and on screen.
+    fn tiled_state() -> State {
+        let mut state = State::new();
+        let mut note = Note::new(NoteKind::Infinite, "tiles");
+        note.pages[0].strokes.push(pen_line(1, 100.0, 120.0, 40.0, 10.0));
+        state.note = Some(note);
+        state.rebuild_spatial();
+        for tile_x in 0..5 {
+            for tile_y in 0..5 {
+                state
+                    .tile_cache
+                    .insert(TileKey::new(0, tile_x, tile_y, 1.0), 1.0, tile_texture());
+            }
+        }
+        assert_eq!(state.tile_cache.len(), 25);
+        state
+    }
+
+    #[test]
+    fn a_committed_stroke_only_invalidates_the_tiles_it_covers() {
+        let mut state = tiled_state();
+        // A stroke crossing the border between tile (0, 0) and tile (1, 0) can
+        // only dirty those two bitmaps.
+        let span = pen_line(2, 500.0, 120.0, 200.0, 10.0);
+        let index = {
+            let page = &mut state.note.as_mut().unwrap().pages[0];
+            page.strokes.push(span.clone());
+            page.strokes.len() - 1
+        };
+        state.note_stroke_inserted(0, index, &span);
+        assert_eq!(
+            state.tile_cache.len(),
+            23,
+            "only the two tiles the new stroke spans are dropped"
+        );
+        assert!(!state.tile_cache.contains(TileKey::new(0, 0, 0, 1.0)));
+        assert!(!state.tile_cache.contains(TileKey::new(0, 1, 0, 1.0)));
+        // Everything else on screen stays cached, including the tiles beside the
+        // ones that were dropped.
+        for (tile_x, tile_y) in [(2, 0), (0, 1), (1, 1), (4, 4)] {
+            assert!(
+                state.tile_cache.contains(TileKey::new(0, tile_x, tile_y, 1.0)),
+                "tile ({tile_x}, {tile_y}) is nowhere near the edit and must stay"
+            );
+        }
+    }
+
+    #[test]
+    fn erasing_a_stroke_invalidates_only_its_own_tile() {
+        let mut state = tiled_state();
+        state.note_stroke_removed(0, 1);
+        assert_eq!(
+            state.tile_cache.len(),
+            24,
+            "one stroke of one tile costs exactly one tile"
+        );
+        assert!(!state.tile_cache.contains(TileKey::new(0, 0, 0, 1.0)));
+        assert!(state.tile_cache.contains(TileKey::new(0, 1, 0, 1.0)));
+    }
+
+    #[test]
+    fn moving_a_stroke_invalidates_where_it_was_and_where_it_landed() {
+        let mut state = tiled_state();
+        // Far enough to land in the next tile across.
+        state.note_strokes_moved(0, &[1], 600.0, 0.0);
+        assert_eq!(
+            state.tile_cache.len(),
+            23,
+            "the old tile and the new one are the only ones dropped"
+        );
+        assert!(!state.tile_cache.contains(TileKey::new(0, 0, 0, 1.0)));
+        assert!(!state.tile_cache.contains(TileKey::new(0, 1, 0, 1.0)));
+        assert!(state.tile_cache.contains(TileKey::new(0, 2, 0, 1.0)));
+    }
+
+    #[test]
+    fn recoloring_and_page_shuffles_only_drop_what_they_have_to() {
+        let mut state = tiled_state();
+        // Recoloring one stroke only costs the tile that stroke is in.
+        state.damage_action(&Action::RecolorStrokes {
+            page: 0,
+            color: "#c0392b".into(),
+            previous: vec![(1, "#23262b".into())],
+        });
+        assert_eq!(state.tile_cache.len(), 24);
+        assert!(!state.tile_cache.contains(TileKey::new(0, 0, 0, 1.0)));
+
+        // Inserting a page moves every sheet, so no tile describes the note any
+        // more and the cache is emptied outright.
+        state.rebuild_spatial();
+        assert!(state.tile_cache.is_empty());
+        assert!(state.empty_tiles.is_empty());
+        assert!(state.tile_paths.is_empty());
+    }
+
+    #[test]
+    fn a_zoom_reuses_the_coarser_tile_until_the_sharp_one_arrives() {
+        let mut state = tiled_state();
+        // Nothing cached yet, so a fresh tile is rasterised and uploaded.
+        let sharp = tiles::tile_scale_bucket(2.0);
+        let mut budget = 2;
+        let (tile, pending) = resolve_tile(&mut state, 0, 0, 0, sharp, false, &mut budget);
+        assert!(tile.is_some(), "a tile with ink is rasterised on demand");
+        assert!(!pending);
+
+        // A zoom in flight reuses the coarser bitmap instead of waiting.
+        state.anim.is_zooming = true;
+        let sharper = tiles::tile_scale_bucket(4.0);
+        let mut budget = 0;
+        let (tile, pending) = resolve_tile(&mut state, 0, 0, 0, sharper, false, &mut budget);
+        let tile = tile.expect("the cached bucket stands in while zooming");
+        assert!(tile.scaled, "a bucket from another zoom step is stretched");
+        assert!(pending, "the sharp tile is still due");
+    }
+
+    #[test]
+    fn heavy_page_tiles_rasterise_once_and_are_drawn_from_the_cache() {
+        let mut state = heavy_page_state();
+        state.width = 1280;
+        state.height = 800;
+        state.camera = Camera {
+            tx: -320.0,
+            ty: -260.0,
+            zoom: 1.0,
+        };
+        let view = state.view_bounds();
+        let bucket = tiles::tile_scale_bucket(state.camera.zoom);
+        let coords = tiles::visible_tile_coords(view, None);
+        assert!(
+            coords.len() >= 4,
+            "the viewport should span several 512 unit tiles, got {}",
+            coords.len()
+        );
+
+        // Cold frame: every visible tile is rasterised from the spatial index
+        // and uploaded once.
+        let mut budget = usize::MAX;
+        let started = std::time::Instant::now();
+        let mut rasterised = 0usize;
+        for (tile_x, tile_y) in &coords {
+            let (tile, pending) =
+                resolve_tile(&mut state, 0, *tile_x, *tile_y, bucket, false, &mut budget);
+            assert!(!pending, "an unlimited budget leaves nothing pending");
+            if tile.is_some() {
+                rasterised += 1;
+            }
+        }
+        let cold = started.elapsed();
+        assert!(rasterised > 0, "the view is full of ink");
+        assert_eq!(
+            state.tile_cache.len(),
+            rasterised,
+            "every rasterised tile is uploaded"
+        );
+
+        // Warm frames: a budget of zero proves no tile has to be rasterised
+        // again, so a settled frame only touches the cache.
+        let frames = 20u32;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            let mut budget = 0;
+            for (tile_x, tile_y) in &coords {
+                let (tile, pending) = resolve_tile(
+                    &mut state, 0, *tile_x, *tile_y, bucket, false, &mut budget,
+                );
+                assert!(
+                    tile.is_some(),
+                    "tile ({tile_x}, {tile_y}) should come from the cache"
+                );
+                assert!(!pending, "the cached tile is already at the target bucket");
+            }
+        }
+        let warm = started.elapsed() / frames;
+
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "heavy page tiles: 9,361 strokes / 123,360 points\n  \
+             cold frame ({} tiles rasterised and uploaded): {:.3}ms\n  \
+             cached frame ({} tiles from the cache): {:.3}ms",
+            coords.len(),
+            ms(cold),
+            coords.len(),
+            ms(warm),
+        );
+        // A cached frame is a lookup per tile: microseconds, not milliseconds.
+        let slack = if cfg!(debug_assertions) { 20.0 } else { 1.0 };
+        assert!(
+            ms(warm) < 2.0 * slack,
+            "a cached frame took {:.3}ms",
+            ms(warm)
+        );
+    }
+
+    /// Set in the child process that owns the GTK drawing.
+    const CANVAS_SNAPSHOT_ENV: &str = "SUMI_CANVAS_SNAPSHOT_CHILD";
+    /// Printed by the child once two frames have been drawn.
+    const CANVAS_SNAPSHOT_DRAWN: &str = "sumi-canvas-snapshot: drawn";
+    /// Printed by the child when this machine cannot initialise GTK.
+    const CANVAS_SNAPSHOT_SKIPPED: &str = "sumi-canvas-snapshot: skipped";
+    /// The exact name of the child test, for the harness filter.
+    const CANVAS_SNAPSHOT_CHILD_TEST: &str = "canvas::tests::canvas_snapshot_child_draws_a_frame";
+
+    /// Draw `SumiCanvas`'s own frames in a process of its own.
+    ///
+    /// Initialising GTK inside the test process would flip the crate-wide
+    /// "initialised" flag and make the canvas tests beside this one reach
+    /// libadwaita from a thread that is not GTK's main thread, so the drawing
+    /// happens in a child, filtered to the single child test.
+    #[test]
+    fn every_sumi_canvas_frame_draws_without_panicking() {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let child = std::process::Command::new(exe)
+            .args(["--exact", CANVAS_SNAPSHOT_CHILD_TEST, "--nocapture"])
+            .env(CANVAS_SNAPSHOT_ENV, "1")
+            .output()
+            .expect("the test binary can be re-run");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success(),
+            "drawing a SumiCanvas frame failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains(CANVAS_SNAPSHOT_DRAWN) || stdout.contains(CANVAS_SNAPSHOT_SKIPPED),
+            "the canvas snapshot child did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn canvas_snapshot_child_draws_a_frame() {
+        if std::env::var_os(CANVAS_SNAPSHOT_ENV).is_none() {
+            // Only the child above owns the GTK drawing.
+            return;
+        }
+        let ready = std::panic::catch_unwind(|| {
+            if !gtk::is_initialized() {
+                let _ = gtk::init();
+            }
+            gtk::is_initialized()
+        })
+        .unwrap_or(false);
+        if !ready {
+            println!("{CANVAS_SNAPSHOT_SKIPPED}");
+            return;
+        }
+
+        let canvas = Canvas::new();
+        // The subclass has to give the app the widget it always had: an
+        // expanding, focusable canvas with the CSS class the theme styles.
+        assert!(canvas.area.hexpands() && canvas.area.vexpands());
+        assert!(canvas.area.is_focusable());
+        assert!(canvas.area.has_css_class("sumi-canvas"));
+
+        let mut note = Note::new(NoteKind::Paged, "gsk");
+        note.pages[0].pattern = PaperPattern::Ruled;
+        note.pages[0]
+            .strokes
+            .push(pen_line(1, 60.0, 80.0, 220.0, 90.0));
+        canvas.set_note(Some(note), None);
+
+        // The first frame rasterises the tiles, the second draws them straight
+        // from the cache, and both have to produce a render node. The size is
+        // passed in so the frame can be drawn without a mapped window.
+        for _ in 0..2 {
+            let snapshot = gtk::Snapshot::new();
+            snapshot_canvas_sized(&canvas.area, &canvas.state, &snapshot, 640, 480);
+            assert!(
+                snapshot.to_node().is_some(),
+                "every canvas frame appends at least the backdrop"
+            );
+        }
+        // The view was fitted to the page and the tiles of the frame are cached.
+        let state = canvas.state.borrow();
+        assert!(state.width > 0 && state.height > 0);
+        assert!(
+            !state.tile_cache.is_empty(),
+            "the frame rasterises the ink it shows"
+        );
+        drop(state);
+        println!("{CANVAS_SNAPSHOT_DRAWN}");
     }
 }
